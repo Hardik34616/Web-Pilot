@@ -183,5 +183,6 @@ Ask, for example, *"Send an email to prof@college.edu with the subject Extension
 `demo/mail.html` mirrors the structure of Gmail's compose UI for repeatable testing without an account.
 
 ## Appearance
+- Used Glassmorphism for Modern Effects
 
 Settings → **Theme**: **System** (follows the OS), **Light** or **Dark**. Both themes come from the same design tokens in `sidepanel.css`. The choice is saved, and `theme-init.js` applies it before the first paint, so the panel never flashes the wrong theme.
