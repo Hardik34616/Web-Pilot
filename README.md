@@ -7,8 +7,12 @@ WebPilot is a Chrome (Manifest V3) side-panel extension. You type something like
 
 ---
 ## SCREENSHOTS
-![Screenshot 1](images/Screenshot%202026-11-24%20233540.png)
-![Screenshot 2](images/Screenshot%202026-11-24%20233604.png)
+
+### Final UX
+![Final UX](images/final-ux.png)
+
+### Working Demo
+![Working Demo](images/working.png)
 
 
 ## Quick start (2 minutes)
