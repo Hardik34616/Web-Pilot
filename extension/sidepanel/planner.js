@@ -10,9 +10,9 @@ import { generateJSON, resetProviderCache } from './providers.js';
 
 export const GENERATED_PASSWORD_KEY = 'generatedPassword';
 
-const TYPES = new Set(['fill', 'select', 'choose', 'check', 'uncheck', 'click', 'press', 'navigate', 'back', 'scroll', 'wait', 'media', 'download', 'set_code', 'ask_user']);
-const NEEDS_TARGET = new Set(['fill', 'select', 'choose', 'check', 'uncheck', 'click']);
-const PAGE_CHANGING = new Set(['click', 'press', 'navigate', 'back']);
+const TYPES = new Set(['fill', 'select', 'choose', 'check', 'uncheck', 'click', 'press', 'navigate', 'back', 'scroll', 'wait', 'media', 'download', 'set_code', 'ask_user', 'open_tab', 'switch_tab', 'close_tab', 'read_text', 'copy', 'paste', 'fetch_email_otp']);
+const NEEDS_TARGET = new Set(['fill', 'select', 'choose', 'check', 'uncheck', 'click', 'paste']);
+const PAGE_CHANGING = new Set(['click', 'press', 'navigate', 'back', 'open_tab', 'switch_tab', 'close_tab', 'fetch_email_otp']);
 const clean = (s, n = 160) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 
 const NEXT_RE = /^\s*(next|continue|proceed|save (and|&) (next|continue)|go to step \d+)\b/i;
@@ -67,6 +67,13 @@ const TYPE_ALIASES = {
   ask: 'ask_user', askuser: 'ask_user', ask_human: 'ask_user', human: 'ask_user',
   write_code: 'set_code', type_code: 'set_code', code: 'set_code', paste_code: 'set_code', replace_code: 'set_code',
   edit_code: 'set_code', enter_code: 'set_code', insert_code: 'set_code', solution: 'set_code', submit_code: 'set_code',
+  new_tab: 'open_tab', open_new_tab: 'open_tab', create_tab: 'open_tab',
+  change_tab: 'switch_tab', focus_tab: 'switch_tab', select_tab: 'switch_tab', goto_tab: 'switch_tab', return_tab: 'switch_tab',
+  remove_tab: 'close_tab', close_current_tab: 'close_tab',
+  read: 'read_text', get_text: 'read_text', extract_text: 'read_text',
+  copy_text: 'copy', copy_otp: 'copy',
+  paste_text: 'paste', paste_otp: 'paste',
+  get_otp: 'fetch_email_otp', email_otp: 'fetch_email_otp', gmail_otp: 'fetch_email_otp', auto_otp: 'fetch_email_otp', verify_email_otp: 'fetch_email_otp',
 };
 // ask_user is only for things a human must do; anything else, the agent should decide itself.
 const HUMAN_ONLY = /\b(otp|one.?time|verification|verify|code|captcha|robot|log ?in|sign ?in|password|payment|card|upi|bank|aadhaar|which (one|of)|prefer|missing|not (in|on) (your|the) profile|don'?t have|do not have|provide|your (phone|email|address|name))\b/i;
@@ -116,6 +123,7 @@ export function normalizePlan(raw, snapshot) {
     }
     if (alias === 'submit' && el?.kind === 'button') kind = 'click';
     if (kind === 'navigate' && !/^https?:\/\//i.test(a.url || '')) { rejected.push('navigate needs a full https:// url'); continue; }
+    if (kind === 'open_tab' && a.url && !/^https?:\/\//i.test(a.url)) { rejected.push('open_tab url must start with http:// or https://'); continue; }
     if (kind === 'ask_user') {
       const q = clean(a.question || a.description || a.value, 300);
       if (!q) continue;
@@ -139,18 +147,38 @@ export function normalizePlan(raw, snapshot) {
     if (el && (type === 'fill' || type === 'select' || type === 'choose') && el.kind === 'checkbox') type = 'check';
     if (el && type === 'fill' && ['button', 'link'].includes(el.kind)) type = a.value != null ? 'choose' : 'click';
     if ((type === 'fill' || type === 'select' || type === 'choose') && a.value == null && !a.profileKey) { rejected.push(`${type} on ${target} has no value or profileKey`); continue; }
+    // Weak models often put the profileKey name into "value" (e.g. value: "fullName", "email", "profile.phone").
+    // Promote it to profileKey so the user's actual saved profile value is filled in locally.
+    let profileKey = a.profileKey || a.profile_key || undefined;
+    let val = a.value != null && a.value !== '' ? String(a.value) : undefined;
+    if ((type === 'fill' || type === 'select' || type === 'choose') && !profileKey && val) {
+      const stripped = val.trim().replace(/^(?:profile\s*\.\s*|profileKey\s*:\s*|your\s+|\[your\s+)/i, '').replace(/\]$/, '').trim();
+      const matchedKey = FIELD_KEYS.find((k) => k.toLowerCase() === stripped.toLowerCase())
+        || (stripped === GENERATED_PASSWORD_KEY ? GENERATED_PASSWORD_KEY : null);
+      if (matchedKey) {
+        profileKey = matchedKey;
+        val = undefined;
+      }
+    }
+    const tabIdNum = Number(a.tab_id ?? a.tabId);
+    const match = clean(a.match ?? a.title ?? (['switch_tab', 'close_tab'].includes(type) ? a.url ?? a.value : ''), 120) || undefined;
     actions.push({
       type,
       target: el ? target : undefined,
       url: a.url,
+      tabId: Number.isFinite(tabIdNum) && tabIdNum > 0 ? tabIdNum : undefined,
+      match,
+      email: clean(a.email ?? a.account, 120) || undefined,
+      site: clean(a.site, 120) || undefined,
+      otp: !!a.otp,
       key: a.key ? String(a.key) : undefined,
       direction: a.direction === 'up' ? 'up' : 'down',
       seconds: Math.min(Math.max(Number(a.seconds) || 2, 1), 10),
       op: a.op === 'pause' ? 'pause' : 'play',
       question: a.question,
-      profileKey: a.profileKey || a.profile_key || undefined,
-      value: a.value != null && a.value !== '' ? String(a.value) : undefined,
-      description: clean(a.description, 120) || defaultDescription(type, el, a),
+      profileKey,
+      value: val,
+      description: clean(a.description, 120) || defaultDescription(type, el, { ...a, profileKey, value: val }),
       sensitive: !!a.sensitive,
     });
   }
@@ -199,6 +227,13 @@ function defaultDescription(type, el, a) {
     case 'wait': return `Wait ${a.seconds || 2}s for the page`;
     case 'media': return a.op === 'pause' ? 'Pause the video' : 'Play the video';
     case 'download': return `Download ${label ? `“${label}”` : 'the file'}`;
+    case 'open_tab': return `Open new tab${a.url ? ` (${a.url})` : ''}`;
+    case 'switch_tab': return `Switch to tab ${a.match || a.tab_id || a.tabId || ''}`.trim();
+    case 'close_tab': return 'Close tab';
+    case 'read_text': return `Read text${label ? ` from “${label}”` : ' on page'}`;
+    case 'copy': return `Copy text${label ? ` from “${label}”` : ''}`;
+    case 'paste': return `Paste into “${label}”`;
+    case 'fetch_email_otp': return 'Fetch OTP from Gmail, paste & submit';
     case 'ask_user': return 'Ask you for help';
     default: return type;
   }
@@ -256,9 +291,9 @@ Return ONLY JSON:
  "start_url":"https://… or null",
  "steps":["short imperative step", "..."],
  "success":"what must be true / visible at the end (e.g. 'the PDF has been downloaded', 'video is playing')",
- "checks":[machine-checkable conditions that ALL hold only when the goal is done, chosen from
-   {"type":"media_playing"} · {"type":"download_complete"} · {"type":"text_visible","text":"phrase shown only after success"} · {"type":"url_contains","text":"…"}
-   — use [] if it can't be checked reliably],
+ "checks":[machine-checkable conditions that ALL hold ONLY at the final end-state (NEVER use generic query/city/topic words like "booking", "search", "login", or city names that appear on search pages), chosen from
+   {"type":"media_playing"} · {"type":"download_complete"} · {"type":"text_visible","text":"exact terminal confirmation phrase like Booking Confirmed or Thank you"} · {"type":"url_contains","text":"terminal path like /confirmation or /checkout"}
+   — use [] whenever success cannot be proven by a single unmistakable terminal phrase],
  "notes":"key assumptions, if any"}
 Use 3–8 steps. The last step verifies the result.`;
 }
@@ -312,7 +347,7 @@ function pickElements(elements, focusText, max) {
   return elements.filter((e) => keep.has(e));
 }
 
-function buildPrompt({ instruction, snapshot: raw, profile, history, step, taskPlan, current, downloads, hasImage }) {
+function buildPrompt({ instruction, snapshot: raw, profile, history, step, taskPlan, current, downloads, hasImage, tabs = [], clipboard = '', autoOtp = true }) {
   const keys = Object.keys(profile);
   const R = makeRedactor(profile, instruction);
   const snapshot = {
@@ -349,11 +384,14 @@ fill{target,value|profileKey} · select{target,value|profileKey} (native dropdow
 choose{target,value} — for autocomplete inputs (stations, cities, airports, search suggestions) and custom (non-native) dropdowns: types / opens, waits for the suggestions, clicks the best match and verifies it. Use it instead of fill + click.
 click{target} · press{target?,key:"Enter"|"Escape"|"Tab"|"ArrowDown"} · navigate{url} · back · scroll{direction:"down"|"up"} · wait{seconds}
 media{target?,op:"play"|"pause"} · download{target (link/button) | url} — saves a file (use for PDFs/notifications/documents)
+open_tab{url?} · switch_tab{tab_id | match} · close_tab{tab_id?} — open, switch between, or close Chrome tabs (see TABS below)
+read_text{target?} · copy{target? | value} · paste{target,value?} — read text from an element/page, copy to clipboard, and paste (paste uses clipboard if value is omitted)
+fetch_email_otp{email?,site?} — automatically opens Gmail in a new tab, switches to the right Gmail account if needed, finds & copies the latest OTP, returns to the website tab, pastes and submits it
 set_code{target,value} — replace ALL code in a code editor with your complete code (use \n for new lines in JSON)
-ask_user{question} — ONLY for OTP/verification codes, CAPTCHA, logging into an existing account, or personal info you can't get. Never ask for permission or confirmation — decide yourself.
+ask_user{question} — ONLY for SMS/phone OTPs, CAPTCHA, logging into an existing account, or personal info you can't get. Never ask for permission or confirmation — decide yourself.
 
 RULES
-- Use only IDs from ELEMENTS. Return 1–8 actions; a click/press/navigate/back must be LAST.
+- Use only IDs from ELEMENTS. Return 1–8 actions; a page/tab-changing action or ask_user must be LAST.
 - Batch: fill all visible fields of a form in one step.
 - Free-text autocomplete fields (email recipients, search boxes) are typed with fill — don't wait for a suggestion. Use choose only to pick from a list (stations, cities, custom dropdowns).
 - Close blocking popups/cookie banners/tours first ("Close (×)", "Reject all", "Not now", "Later"); if there is no button, press Escape.
@@ -361,12 +399,13 @@ RULES
 - After typing a search, press Enter (or click the search button). Use direct URLs when you know them.
 - To get a file: use download on the link (prefer [PDF] links). If the tab itself is a PDF, use download with the page url.
 - The "id" in every action must be copied exactly from ELEMENTS (e.g. "target":"${els[0]?.id || 'w_1'}").
-- Read HISTORY: never repeat an action that FAILED or had NO VISIBLE CHANGE — try another element, scroll, a menu, site search or a URL. If the page doesn't match the plan, adapt and send "revised_steps".
-- Personal data → profileKey (values hidden from you). New-account passwords → profileKey "${GENERATED_PASSWORD_KEY}" in password and confirm fields. Never type OTPs/card/bank/ID numbers or solve CAPTCHAs (ask_user). Never pay/buy/delete unless asked.
+- Read HISTORY and ERRORS: never repeat an action that FAILED or had NO VISIBLE CHANGE — diagnose why and fix it yourself (pick one of the listed options, fix invalid input, close a blocking popup, scroll to reveal controls, or use site search/menu).
+- Personal data → profileKey (values hidden from you). New-account passwords → profileKey "${GENERATED_PASSWORD_KEY}" in password and confirm fields. Never type card/bank/ID numbers or solve CAPTCHAs (ask_user).
+- ${autoOtp ? 'EMAIL OTPs: if the page asks for an email OTP / verification code, call fetch_email_otp{} (it handles opening Gmail, account switching, reading, copying, returning, pasting, and submitting automatically). Only ask_user if Gmail login is required or it is an SMS-only OTP.' : 'Never type OTPs — ask_user when an OTP is required.'} Never pay/buy/delete unless asked.
 - Click final submit/sign-up only if the command asks for it.
 - LOGGING IN to an existing account: type the username/email (from the command or a profileKey), then ask_user to enter the password and any CAPTCHA themselves (WebPilot never types real passwords or solves CAPTCHAs), then continue. Elements marked [COVERED] are behind a popup/overlay — close it first. Stop before any payment.
 - CODING PROBLEMS (a code editor is on the page): read the whole problem statement in "text". Keep the editor's language, class name and function signature EXACTLY as in the existing code. Write a complete, correct, efficient solution that handles edge cases — no main() or input reading unless the template has it, no debug prints. set_code it, then click Submit (or Run, then Submit). Read JUDGE: if it is not accepted, work out the bug from the verdict (runtime error, wrong answer on a test, time limit) and set_code a fixed version. Done only when the judge shows accepted / all tests passed.
-- status "achieved" ONLY when this page (or DOWNLOADS) proves "Done when" — give evidence, no actions. Otherwise "in_progress". "blocked" only if impossible.
+- STRICT COMPLETION CHECK: status "achieved" ONLY when this page (or DOWNLOADS) genuinely proves "Done when" AND there are no unresolved ERRORS AND all required TASK PLAN steps are complete. Never return "achieved" while still on a search results page (google.com/search) for a multi-step task. Otherwise return "in_progress" with your next actions. "blocked" only if truly impossible.
 
 ${hasImage ? 'SCREENSHOT: if an image is attached, it shows exactly what is on screen now. Coloured boxes with numbers mark elements: number N = the element whose id ends in "_N". Use it to understand the layout, find the right field or button, spot popups, and verify results.\n\n' : ''}PAGE (step ${step})
 url: ${snapshot.url}
@@ -383,6 +422,8 @@ ${String(e.value || '').slice(0, 4000)}
 >>>
 JUDGE / RESULT PANEL: ${R(raw.results) || 'nothing yet (not run or submitted)'}
 `).join('')}PROFILE KEYS: ${keys.length ? keys.join(', ') : '(empty)'}, ${GENERATED_PASSWORD_KEY}
+CLIPBOARD: ${clipboard ? `has ${clipboard.length} chars` : 'empty'}
+TABS: ${tabs.length ? tabs.map((t) => `[${t.id}] "${clean(t.title, 36)}" ${shortHref(t.url) || t.url}${t.current ? ' (CURRENT)' : ''}${t.origin ? ' (ORIGIN)' : ''}`).join(' | ') : '(active tab only)'}
 DOWNLOADS: ${downloads?.length ? downloads.join('; ') : 'none yet'}
 HISTORY:
 ${history.length ? history.slice(-14).map((h, i) => `${i + 1}. ${R(h)}`).join('\n') : '(first step)'}
@@ -392,8 +433,8 @@ Reply ONLY with JSON:
 }
 
 // ---------- AI planner (Groq / OpenRouter / Gemini) ----------
-export async function planWithAI({ instruction, snapshot, profile, history = [], step = 1, taskPlan = null, current = 1, downloads = [], settings, onNotice, image = null }) {
-  const prompt = buildPrompt({ instruction, snapshot, profile, history, step, taskPlan, current, downloads, hasImage: !!image });
+export async function planWithAI({ instruction, snapshot, profile, history = [], step = 1, taskPlan = null, current = 1, downloads = [], settings, onNotice, image = null, tabs = [], clipboard = '' }) {
+  const prompt = buildPrompt({ instruction, snapshot, profile, history, step, taskPlan, current, downloads, hasImage: !!image, tabs, clipboard, autoOtp: settings?.autoOtp !== false });
   const coding = snapshot.elements.some((e) => e.kind === 'code-editor');
   const { raw, model, sawImage } = await generateJSON(settings, prompt, onNotice, { maxTokens: coding ? 3000 : 900, image });
   const plan = normalizePlan(raw, snapshot);

@@ -7,6 +7,7 @@ import { classify, needsApproval } from './safety.js';
 import { store } from './storage.js';
 import * as cdp from './input.js';
 import { icon } from './icons.js';
+import { detectOtpScreen, runEmailOtpFlow } from './otp.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -14,7 +15,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let settings, profile, askKeys, workflows, history;
-let running = false, stopRequested = false, pendingApproval = null, lastModelNotice = null;
+let running = false, stopRequested = false, pendingApproval = null, lastModelNotice = null, typewriter = null;
 
 // ======================================================================
 // Init
@@ -32,15 +33,29 @@ async function init() {
 
   // composer
   const task = $('#task');
+  typewriter = initTypewriterPlaceholder(task);
   task.addEventListener('input', autoGrow);
   task.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitTask(); }
   });
   $('#run').addEventListener('click', submitTask);
   $('#stop').addEventListener('click', requestStop);
-  $$('.chip').forEach((c) => c.addEventListener('click', () => { task.value = c.dataset.prompt || c.textContent.trim(); autoGrow(); task.focus(); }));
+  const welcomeHTML = $('#welcome')?.outerHTML || '';
+  $('#log').addEventListener('click', (e) => {
+    const c = e.target.closest('.chip');
+    if (!c) return;
+    task.value = c.dataset.prompt || c.textContent.trim();
+    autoGrow();
+    typewriter?.stop();
+    task.focus();
+  });
   $('#saveWf').addEventListener('click', saveWorkflow);
-  $('#clearLog').addEventListener('click', () => { if (!running) $('#log').innerHTML = ''; });
+  $('#clearLog').addEventListener('click', () => {
+    if (!running) {
+      $('#log').innerHTML = welcomeHTML;
+      if (!$('#task').value.trim()) typewriter?.restart();
+    }
+  });
 
   // profile
   renderProfileForm();
@@ -107,6 +122,13 @@ function activityFor(a, el) {
     case 'media': return 'Controlling media';
     case 'download': return 'Downloading file';
     case 'set_code': return 'Writing code';
+    case 'open_tab': return 'Opening new tab';
+    case 'switch_tab': return 'Switching tab';
+    case 'close_tab': return 'Closing tab';
+    case 'read_text': return 'Reading text';
+    case 'copy': return 'Copying text';
+    case 'paste': return 'Pasting text';
+    case 'fetch_email_otp': return 'Fetching Gmail OTP';
     default: return 'Working';
   }
 }
@@ -117,7 +139,87 @@ function showTab(name) {
 }
 function currentMode() { return $('input[name="mode"]:checked')?.value || 'review'; }
 function setMode(m) { const r = $(`input[name="mode"][value="${m}"]`); if (r) r.checked = true; }
-function autoGrow() { const t = $('#task'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 140) + 'px'; }
+function autoGrow() {
+  const t = $('#task');
+  t.style.height = 'auto';
+  t.style.height = Math.min(t.scrollHeight, 140) + 'px';
+  typewriter?.sync();
+}
+
+function initTypewriterPlaceholder(task) {
+  const ph = $('#taskPh');
+  const out = $('#taskPhText');
+  if (!ph || !out) return null;
+  const lines = [
+    'Ask WebPilot anything…',
+    'Fill this form with my profile details…',
+    'Open YouTube and play GTA 6 trailer…',
+    'Draft an email to my professor in Gmail…',
+    'Download the latest notification PDF…',
+    'Create an account using my saved info…',
+    'Solve this coding problem and submit…',
+    'Find hackathons in Pune on Unstop…',
+  ];
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  let idx = 0, pos = lines[0].length, dir = -1, timer = null, stopped = false;
+
+  const sync = () => ph.classList.toggle('hidden', running || stopped || task.value.length > 0);
+  const stop = () => {
+    stopped = true;
+    clearTimeout(timer);
+    timer = null;
+    sync();
+  };
+  const tick = () => {
+    if (stopped || running || task.value.length > 0) return;
+    if (document.hidden) {
+      timer = setTimeout(tick, 400);
+      return;
+    }
+    const line = lines[idx];
+    if (dir === -1) {
+      if (pos > 0) {
+        pos--;
+        out.textContent = line.slice(0, pos);
+        timer = setTimeout(tick, 22);
+      } else {
+        idx = (idx + 1) % lines.length;
+        dir = 1;
+        timer = setTimeout(tick, 280);
+      }
+    } else {
+      const next = lines[idx];
+      if (pos < next.length) {
+        pos++;
+        out.textContent = next.slice(0, pos);
+        timer = setTimeout(tick, 36 + Math.random() * 24);
+      } else {
+        dir = -1;
+        timer = setTimeout(tick, 2100);
+      }
+    }
+  };
+  const restart = () => {
+    clearTimeout(timer);
+    stopped = false;
+    idx = 0;
+    pos = lines[0].length;
+    dir = -1;
+    out.textContent = lines[0];
+    sync();
+    if (!reduced && !running && task.value.length === 0) {
+      timer = setTimeout(tick, 1800);
+    }
+  };
+
+  task.addEventListener('input', () => {
+    if (task.value.length > 0) stop();
+    else sync();
+  });
+  sync();
+  if (!reduced) timer = setTimeout(tick, 1800);
+  return { stop, restart, sync };
+}
 function flash(sel, text) { const el = $(sel); el.textContent = text; setTimeout(() => { el.textContent = ''; }, 2200); }
 
 function updateStatus(busyText) {
@@ -495,7 +597,33 @@ const cursorOp = (tabId, op, label) => send(tabId, { cmd: 'cursor', op, label },
 let realInputOn = false, realInputWarned = false;
 const normVal = (v) => String(v ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
 
-/** Perform click / fill / check / press with genuine input. Returns null to let the JS path handle it. */
+let agentClipboard = '';
+const isMacPlatform = () => /Mac/i.test(navigator.userAgentData?.platform || navigator.platform || '');
+
+/** Write text to the Windows/OS system clipboard reliably (sidepanel or active tab fallback). */
+async function writeWindowsClipboard(text, tabId) {
+  const s = String(text ?? '');
+  try {
+    await navigator.clipboard.writeText(s);
+    return true;
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = s;
+    ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (ok) return true;
+  } catch {}
+  if (tabId) {
+    try { return !!(await send(tabId, { cmd: 'clipboard_copy', text: s })); } catch {}
+  }
+  return false;
+}
+
+/** Perform click / fill / paste / check / press with genuine input. Returns null to let the JS path handle it. */
 async function realPerform(a, value, tabId) {
   try {
     if (!(await cdp.attach(tabId))) return null;
@@ -504,7 +632,7 @@ async function realPerform(a, value, tabId) {
     return null;
   }
   if (a.type === 'press' && !a.target) { cursorOp(tabId, 'tag', `Press ${a.key || 'Enter'}`); await cdp.press(tabId, a.key || 'Enter'); return { detail: `pressed ${a.key || 'Enter'} (real key)` }; }
-  const verb = { click: 'Clicking', fill: 'Typing', check: 'Checking', uncheck: 'Unchecking', press: 'Pressing ' + (a.key || 'Enter') }[a.type];
+  const verb = { click: 'Clicking', fill: 'Typing', paste: 'Pasting', check: 'Checking', uncheck: 'Unchecking', press: 'Pressing ' + (a.key || 'Enter') }[a.type];
   const loc = await locateEl(tabId, a.target, verb);
   if (loc.noReal) return null;
   // Covered at every point we tried: a real click would hit the overlay, so let the in-page path click the
@@ -525,26 +653,77 @@ async function realPerform(a, value, tabId) {
       await cdp.click(tabId, loc.x, loc.y);
       return { detail: `${want ? 'checked' : 'unchecked'} (real click)` };
     }
+    case 'paste':
     case 'fill': {
       if (loc.isSelect || !loc.editable || ['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range', 'file'].includes(loc.type)) return null;
-      if (loc.blocked) throw new Error('WebPilot never types CAPTCHAs, OTPs or card details — ask the user.');
-      if (loc.type === 'password' && a.profileKey !== GENERATED_PASSWORD_KEY) throw new Error('Password fields can only be filled with a password generated by WebPilot — ask the user to type their password.');
-      await cursorMove(tabId, loc.x, loc.y, `Typing in “${short(loc.label)}”`);
+      if (loc.blocked) throw new Error('WebPilot never types CAPTCHAs or card details — ask the user.');
+      const allowOtp = !!a.otp || (settings.autoOtp !== false && value === agentClipboard);
+      if (loc.otp && !allowOtp) throw new Error('WebPilot only fills OTPs retrieved automatically from Gmail — ask the user.');
+      if (loc.type === 'password' && a.profileKey !== GENERATED_PASSWORD_KEY && !(loc.otp && allowOtp)) {
+        throw new Error('Password fields can only be filled with a password generated by WebPilot — ask the user to type their password.');
+      }
+      const valStr = String(value ?? '');
+      // Write Windows clipboard BEFORE clicking/focusing target input so clipboard fallback never steals focus!
+      if (a.type === 'paste' && valStr) await writeWindowsClipboard(valStr, tabId);
+
+      if (loc.otpBoxes >= 4) {
+        const fid = frameOf.get(a.target) || 0;
+        const boxes = await send(tabId, { cmd: 'otp_boxes', target: a.target }, fid).catch(() => null);
+        if (boxes && boxes.length >= 4) {
+          const ox = loc.off?.x || 0, oy = loc.off?.y || 0;
+          await cursorMove(tabId, boxes[0].x + ox, boxes[0].y + oy, 'Pasting OTP');
+          cursorOp(tabId, 'click');
+          await cdp.click(tabId, boxes[0].x + ox, boxes[0].y + oy);
+          await sleep(60);
+          if (a.type === 'paste') {
+            await cdp.press(tabId, 'v', isMacPlatform() ? 4 : 2, ['paste']);
+            await sleep(180);
+            const afterPaste = await send(tabId, { cmd: 'otp_boxes', target: a.target }, fid).catch(() => []);
+            const joined = afterPaste.map((b) => b.value || '').join('');
+            if ((valStr && joined.slice(0, valStr.length) === valStr) || (!valStr && joined.length >= 4)) {
+              return { detail: `pasted OTP (Ctrl+V) across ${boxes.length} boxes` };
+            }
+          }
+          // Fallback: click & type 1 digit per box using real trusted keystrokes
+          for (let idx = 0; idx < Math.min(valStr.length, boxes.length); idx++) {
+            await cdp.click(tabId, boxes[idx].x + ox, boxes[idx].y + oy);
+            await sleep(25);
+            await cdp.selectAll(tabId);
+            await cdp.press(tabId, 'Backspace');
+            await cdp.typeText(tabId, valStr[idx]);
+            await sleep(30);
+          }
+          cursorOp(tabId, 'tag', '');
+          return { detail: `entered ${valStr.length}-char OTP across ${boxes.length} boxes (real keys)` };
+        }
+        return null;
+      }
+
+      await cursorMove(tabId, loc.x, loc.y, `${a.type === 'paste' ? 'Pasting' : 'Typing'} in “${short(loc.label)}”`);
       cursorOp(tabId, 'click');
       await cdp.click(tabId, loc.x, loc.y);
       if (loc.readOnly) throw new Error(`“${loc.label}” is read-only — probably a date or option picker. I clicked it; choose the value from the picker that opened.`);
       await sleep(60);
       await cdp.selectAll(tabId);
       await cdp.press(tabId, 'Backspace');
-      await cdp.typeText(tabId, String(value));
+      let usedCtrlV = false;
+      if (a.type === 'paste') {
+        await cdp.press(tabId, 'v', isMacPlatform() ? 4 : 2, ['paste']);
+        await sleep(160);
+        const pastedVal = await send(tabId, { cmd: 'value', target: a.target }).catch(() => null);
+        if ((valStr && pastedVal != null && normVal(pastedVal) === normVal(valStr)) || (!valStr && pastedVal && String(pastedVal).trim().length >= 4)) {
+          usedCtrlV = true;
+        }
+      }
+      if (!usedCtrlV && valStr) await cdp.typeText(tabId, valStr);
       cursorOp(tabId, 'tag', '');
       await sleep(150);
       const now = await send(tabId, { cmd: 'value', target: a.target }).catch(() => null);
-      if (now != null && loc.type !== 'password' && normVal(now) !== normVal(value)) {
+      if (now != null && loc.type !== 'password' && normVal(now) !== normVal(valStr)) {
         if (!String(now).trim()) return null; // nothing landed — let the JS setter try
-        return { detail: `typed into “${loc.label}” — the field now shows “${String(now).slice(0, 40)}”` };
+        return { detail: `${a.type === 'paste' ? 'pasted' : 'typed'} into “${loc.label}” — the field now shows “${String(now).slice(0, 40)}”` };
       }
-      return { detail: `typed into “${loc.label}” (real keys)` };
+      return { detail: `${a.type === 'paste' ? (usedCtrlV ? 'pasted (Ctrl+V)' : 'pasted') : 'typed'} into “${loc.label}” (real keys)` };
     }
     case 'press':
       await cursorMove(tabId, loc.x, loc.y, `Press ${a.key || 'Enter'}`);
@@ -813,7 +992,20 @@ function watchNewTab(openerId) {
   return () => { chrome.tabs.onCreated.removeListener(onCreated); return created; };
 }
 
-async function perform(a, value, tabId) {
+async function listWindowTabs(currentTabId, originTabId) {
+  const all = await chrome.tabs.query({ currentWindow: true }).catch(() => []);
+  return all.map((t) => ({ id: t.id, title: t.title || '', url: t.url || '', current: t.id === currentTabId, origin: t.id === originTabId }));
+}
+
+function findMatchingTab(tabs, a, originTabId) {
+  if (a.tabId) return tabs.find((t) => t.id === a.tabId) || null;
+  const q = String(a.match || '').trim().toLowerCase();
+  if (!q) return null;
+  if (/^(origin|original|back|website)$/.test(q) && originTabId) return tabs.find((t) => t.id === originTabId) || null;
+  return tabs.find((t) => t.url.toLowerCase().includes(q) || t.title.toLowerCase().includes(q)) || null;
+}
+
+async function perform(a, value, tabId, runtime = {}) {
   switch (a.type) {
     case 'navigate': await chrome.tabs.update(tabId, { url: a.url }); return { detail: 'opened page' };
     case 'back': await chrome.tabs.goBack(tabId); return { detail: 'went back' };
@@ -821,24 +1013,93 @@ async function perform(a, value, tabId) {
     case 'download': return downloadFile(a, tabId);
     case 'set_code': return writeCode(tabId, a.target, value);
     case 'choose': return chooseOption(a, value, tabId);
-    default:
+    case 'open_tab': {
+      const created = await chrome.tabs.create({ url: a.url || 'about:blank', active: true });
+      return { detail: `opened tab${a.url ? ` (${hostOf(a.url) || a.url})` : ''}`, newTabId: created.id };
+    }
+    case 'switch_tab': {
+      const tabs = await listWindowTabs(tabId, runtime.originTabId);
+      const hit = findMatchingTab(tabs, a, runtime.originTabId);
+      if (!hit) throw new Error(`No open tab matching “${a.match || a.tabId || ''}”.`);
+      await chrome.tabs.update(hit.id, { active: true });
+      return { detail: `switched to “${(hit.title || hit.url).slice(0, 50)}”`, newTabId: hit.id };
+    }
+    case 'close_tab': {
+      const tabs = await listWindowTabs(tabId, runtime.originTabId);
+      if (tabs.length <= 1) throw new Error('Cannot close the last remaining tab in this window.');
+      const hit = (a.tabId || a.match) ? findMatchingTab(tabs, a, runtime.originTabId) : tabs.find((t) => t.id === tabId);
+      if (!hit) throw new Error(`No open tab matching “${a.match || a.tabId || ''}”.`);
+      let nextTabId = tabId;
+      if (hit.id === tabId) {
+        const fallback = tabs.find((t) => t.id === runtime.originTabId && t.id !== hit.id) || tabs.find((t) => t.id !== hit.id);
+        if (fallback) {
+          await chrome.tabs.update(fallback.id, { active: true }).catch(() => {});
+          nextTabId = fallback.id;
+        }
+      }
+      await chrome.tabs.remove(hit.id);
+      return { detail: `closed tab “${(hit.title || hit.url).slice(0, 40)}”`, newTabId: nextTabId };
+    }
+    case 'read_text': {
       await inject(tabId);
-      if (realInputOn && ['click', 'fill', 'check', 'uncheck', 'press'].includes(a.type)) {
+      const text = await send(tabId, { cmd: 'read_text', target: a.target });
+      return { detail: `read ${String(text || '').length} chars`, text: String(text || '') };
+    }
+    case 'copy': {
+      let text = value;
+      if (!text) {
+        await inject(tabId);
+        text = await send(tabId, { cmd: 'read_text', target: a.target });
+      }
+      agentClipboard = String(text || '');
+      await writeWindowsClipboard(agentClipboard, tabId);
+      return { detail: `copied ${agentClipboard.length} chars`, copied: agentClipboard };
+    }
+    case 'fetch_email_otp': {
+      const res = await runEmailOtpFlow({
+        tabId,
+        instruction: runtime.instruction || '',
+        profile: runtime.profile || {},
+        steps: runtime.steps || [],
+        originSnap: runtime.snap || null,
+        excludeOtps: runtime.excludeOtps || [],
+        inject,
+        send,
+        snapshotTab,
+        perform: (act, val, tid) => perform(act, val, tid, runtime),
+        addMsg,
+        setActivity,
+        setClipboard: (v) => { agentClipboard = String(v || ''); },
+        writeClipboard: writeWindowsClipboard,
+        stopCheck: () => stopRequested,
+      });
+      if (!res.ok) throw new Error(res.reason || 'Could not retrieve email OTP automatically.');
+      return { detail: res.pasted ? `copied & submitted OTP (${res.otp})` : `copied OTP (${res.otp})`, newTabId: res.originTabId, otpResult: res };
+    }
+    default: {
+      let effectiveValue = a.type === 'paste' && (value == null || value === '') ? agentClipboard : value;
+      if (a.type === 'paste' && !effectiveValue) {
+        try { effectiveValue = await navigator.clipboard.readText(); } catch {}
+      }
+      await inject(tabId);
+      if (realInputOn && ['click', 'fill', 'paste', 'check', 'uncheck', 'press'].includes(a.type)) {
         try {
-          const r = await realPerform(a, value, tabId);
+          const r = await realPerform(a, effectiveValue, tabId);
           if (r) return r;
         } catch (e) {
-          if (/covered|never types|Password fields|read-only|no longer on the page/.test(e.message)) throw e;
+          if (/covered|never types|Password fields|only fills OTPs|read-only|no longer on the page/.test(e.message)) throw e;
           // debugger hiccup → fall through to simulated input
         }
       }
       try {
-        return await send(tabId, { cmd: 'execute', action: a, value, opts: { allowPassword: a.profileKey === GENERATED_PASSWORD_KEY } });
+        const allowOtp = !!a.otp || (settings.autoOtp !== false && effectiveValue && effectiveValue === agentClipboard);
+        return await send(tabId, { cmd: 'execute', action: a, value: effectiveValue, opts: { allowPassword: a.profileKey === GENERATED_PASSWORD_KEY, allowOtp } });
       } catch (e) {
         // the page navigated away before replying — that's what a click/Enter is supposed to do
         if (isPageChanging(a) && /port closed|receiving end|context invalidated|message channel/i.test(e.message)) return { detail: 'page is loading' };
         throw e;
       }
+    }
   }
 }
 
@@ -871,6 +1132,13 @@ function describeStep(a, el) {
     case 'choose': return `chose "${a.profileKey ? 'profile.' + a.profileKey : a.value}" in${label} [${a.target}]`;
     case 'set_code': return `wrote ${String(a.value || '').split('\n').length} lines of code into the editor [${a.target}]`;
     case 'download': return `downloaded${label || (a.url ? ` ${a.url.slice(0, 80)}` : '')}${a.target ? ` [${a.target}]` : ''}`;
+    case 'open_tab': return `opened tab${a.url ? ` ${a.url}` : ''}`;
+    case 'switch_tab': return `switched to tab ${a.match || a.tabId || ''}`.trim();
+    case 'close_tab': return 'closed tab';
+    case 'read_text': return `read text${label ? ` from${label}` : ''}`;
+    case 'copy': return `copied text${label ? ` from${label}` : ''}`;
+    case 'paste': return `pasted into${label} [${a.target}]`;
+    case 'fetch_email_otp': return 'retrieved email OTP from Gmail and submitted it';
     default: return a.type;
   }
 }
@@ -912,14 +1180,33 @@ const CHECK_TEXT = {
   url_contains: (c) => `the address contains “${c.text}”`,
 };
 
+const isSearchEnginePage = (url) => /(?:^|\.)(google\.[a-z.]+|bing\.com|duckduckgo\.com|search\.yahoo\.com)\/search/i.test(url || '');
+const urlPathMatches = (url, needle) => {
+  const n = String(needle || '').toLowerCase();
+  if (!n) return false;
+  if (n.includes('?') || n.includes('=')) return (url || '').toLowerCase().includes(n);
+  try {
+    const u = new URL(url);
+    return (u.hostname + u.pathname).toLowerCase().includes(n);
+  } catch {
+    return (url || '').toLowerCase().includes(n);
+  }
+};
+
 /** Evaluate the plan's machine-checkable success conditions locally (no AI call needed). */
-async function checksPass(checks, snap, tabId, downloads) {
+async function checksPass(checks, snap, tabId, downloads, { taskPlan = null, current = 1 } = {}) {
+  if (snap.errors?.length) return { pass: false, snap };
+  if (isSearchEnginePage(snap.url)) return { pass: false, snap };
+  const needsStepProgress = !checks.some((c) => c.type === 'media_playing' || c.type === 'download_complete');
+  if (needsStepProgress && taskPlan?.steps?.length > 1 && current < taskPlan.steps.length) {
+    return { pass: false, snap };
+  }
   const test = (sn) => checks.every((c) => {
     switch (c.type) {
       case 'media_playing': return sn.elements.some((e) => e.kind === 'media' && e.playing);
       case 'download_complete': return downloads.some((d) => d.state === 'complete');
       case 'text_visible': return [sn.text, sn.title, sn.popupText, ...(sn.headings || []), ...(sn.notices || [])].join(' ').toLowerCase().includes(c.text.toLowerCase());
-      case 'url_contains': return (sn.url || '').toLowerCase().includes(c.text.toLowerCase());
+      case 'url_contains': return urlPathMatches(sn.url, c.text);
       default: return false;
     }
   });
@@ -944,7 +1231,7 @@ const sameSite = (a, b) => { const x = hostOf(a), y = hostOf(b); return !!x && (
 // ======================================================================
 // Agent loop
 // ======================================================================
-const MAX_STEPS = 30;
+const MAX_STEPS = 40;
 
 function submitTask() {
   const text = $('#task').value.trim();
@@ -966,7 +1253,12 @@ function setRunning(on) {
   $('#stop').hidden = !on;
   $('#task').disabled = on;
   document.body.classList.toggle('running', on);
-  if (on) setActivity('busy', 'Starting');
+  if (on) {
+    typewriter?.stop();
+    setActivity('busy', 'Starting');
+  } else if (!$('#task').value.trim()) {
+    typewriter?.restart();
+  }
   updateStatus();
 }
 
@@ -995,10 +1287,13 @@ async function runTask(instruction, mode) {
   addMsg('system', `Mode: ${modeName}${realInputOn ? ' · real clicks' : ''}${useVision ? ' · vision' : ''} · ${useAI ? `${PROVIDERS[providerOf(settings)].name.split(' ')[0]} agent` : 'offline matcher (add a free API key in Settings for the full agent)'}`);
 
   const prof = effectiveProfile(profile);
-  const ctx = { askKeys, goal: instruction, codeEditor: false };
+  const autoOtp = settings.autoOtp !== false;
+  agentClipboard = '';
+  const ctx = { askKeys, goal: instruction, codeEditor: false, autoOtp, clipboard: '' };
   const steps = [];           // what happened so far — fed back to the AI each step
   const missing = new Set();
   const counts = { done: 0, skipped: 0, failed: 0 };
+  const originTabId = tab.id;
   let tabId = tab.id;
   let status = 'stopped', note = '';
   let password = null, passwordSite = '';
@@ -1007,7 +1302,8 @@ async function runTask(instruction, mode) {
   let taskPlan = null, planCard = null, current = 1, pendingStart = null;
   const downloads = []; // {id, file, mime, state}
   const tried = new Set(); // built-in moves already used
-  let emptyStreak = 0, aiFail = 0;
+  const triedOtps = new Set(); // OTPs already attempted on this site so an old OTP is never retried in a loop
+  let emptyStreak = 0, aiFail = 0, otpAttempts = 0;
 
   const stuck = async (why) => {
     const r = await askUser(`${why}\nYou can fix it on the page yourself, or type a hint, then press Continue.`);
@@ -1046,7 +1342,7 @@ async function runTask(instruction, mode) {
       let snap = nextSnap || await snapshotTab(tabId);
       nextSnap = null;
       if (taskPlan?.checks?.length && counts.done > 0) {
-        const r = await checksPass(taskPlan.checks, snap, tabId, downloads);
+        const r = await checksPass(taskPlan.checks, snap, tabId, downloads, { taskPlan, current, doneCount: counts.done });
         snap = r.snap;
         if (r.pass) {
           status = 'achieved';
@@ -1064,6 +1360,7 @@ async function runTask(instruction, mode) {
 
       // ---- plan ----
       let plan;
+      const otpScreen = autoOtp ? detectOtpScreen(snap) : null;
       if (pendingStart) {
         // the plan already knows where to go — no need to ask the AI for that
         plan = { message: `Opening ${hostOf(pendingStart)}…`, status: 'in_progress', missing: [], planStep: 1, revisedSteps: null,
@@ -1072,12 +1369,25 @@ async function runTask(instruction, mode) {
       } else if ((plan = autoDismissPlan(snap, instruction, tried))) {
         addMsg('system', `Closing a popup: “${snap.popupText.slice(0, 70)}…”`);
         steps.push(`(WebPilot auto-closed a popup: "${snap.popupText.slice(0, 80)}")`);
+      } else if (otpScreen?.needed && otpAttempts < 2 && !tried.has('otp:' + sig)) {
+        tried.add('otp:' + sig);
+        otpAttempts++;
+        plan = {
+          message: 'Verification OTP needed — checking Gmail automatically…',
+          status: 'in_progress',
+          missing: [],
+          planStep: current,
+          revisedSteps: null,
+          actions: [{ type: 'fetch_email_otp', otp: true, description: 'Open Gmail, copy latest OTP, return & submit' }],
+          auto: true,
+        };
       } else if (useAI) {
         setActivity('busy', useVision ? 'Analyzing page' : 'Thinking');
         try {
           const image = useVision && scriptable(snap.url) ? await withTimeout(captureScreen(tabId, snap), 8000, "screenshot timed out").catch(() => null) : null;
+          const tabs = await listWindowTabs(tabId, originTabId);
           plan = await planWithAI({
-            instruction, snapshot: snap, profile: prof, history: steps, step, settings, image,
+            instruction, snapshot: snap, profile: prof, history: steps, step, settings, image, tabs, clipboard: agentClipboard,
             taskPlan, current, downloads: downloads.map((d) => `"${d.file}" (${d.mime || 'unknown type'}, ${d.state})`),
             onNotice: noticeLine(),
           });
@@ -1126,6 +1436,22 @@ async function runTask(instruction, mode) {
 
       // ---- finished? ----
       if (!plan.actions.length) {
+        if (plan.status === 'achieved' && useAI) {
+          const premature = snap.errors?.length
+            ? `page still shows errors: ${snap.errors.slice(0, 2).join('; ')}`
+            : isSearchEnginePage(snap.url) && !/\bgoogle search\b/i.test(instruction)
+              ? `still on search results (${host})`
+              : taskPlan?.steps?.length > 2 && current < taskPlan.steps.length - 1 && counts.done < 2
+                ? `only at plan step ${current}/${taskPlan.steps.length}`
+                : '';
+          if (premature && !tried.has('premature:' + sig)) {
+            tried.add('premature:' + sig);
+            addMsg('system', `Goal not verified yet (${premature}) — continuing…`);
+            steps.push(`PREMATURE ACHIEVED REJECTED (${premature}). Do NOT stop yet — inspect the current page and perform the next action toward: ${taskPlan?.success || instruction}`);
+            nextSnap = null;
+            continue;
+          }
+        }
         if (plan.status === 'achieved' || !useAI) { status = useAI ? 'achieved' : 'completed'; note = plan.evidence || ''; break; }
         if (plan.status === 'blocked') { status = 'blocked'; note = plan.message || plan.thought; break; }
         emptyStreak++;
@@ -1179,6 +1505,22 @@ async function runTask(instruction, mode) {
         const el = byId[a.target];
 
         if (a.type === 'ask_user') {
+          if (autoOtp && /\b(otp|verification code|verify code|passcode|email code|one.?time)\b/i.test(a.question || '') && !tried.has('askotp:' + sig)) {
+            tried.add('askotp:' + sig);
+            card.set(i, 'running', 'checking Gmail for OTP');
+            try {
+              const res = await perform({ type: 'fetch_email_otp', otp: true }, null, tabId, { originTabId, instruction, profile: prof, steps, snap });
+              if (res?.newTabId) tabId = res.newTabId;
+              ctx.clipboard = agentClipboard;
+              card.set(i, 'done', res.detail);
+              counts.done++;
+              steps.push(`auto-retrieved email OTP from Gmail and submitted it`);
+              pageChanged = true;
+              break;
+            } catch (otpErr) {
+              addMsg('system', `Auto-OTP fallback: ${otpErr.message}`);
+            }
+          }
           card.set(i, 'waiting', 'waiting for you');
           const r = await askUser(a.question);
           if (r.action === 'stop') { card.set(i, 'skipped', 'stopped by you'); stopRequested = true; status = 'stopped'; break; }
@@ -1193,9 +1535,13 @@ async function runTask(instruction, mode) {
           if (!password) { password = makePassword(); passwordSite = host; showPasswordCard(password, host); }
           value = password;
         } else if (a.type === 'fill' || a.type === 'select' || a.type === 'choose') {
-          value = (a.profileKey && prof[a.profileKey]) || a.value;
-        } else if (a.type === 'navigate') {
+          value = a.profileKey ? prof[a.profileKey] : (a.value && prof[a.value] ? prof[a.value] : a.value);
+        } else if (a.type === 'paste') {
+          value = a.value || agentClipboard;
+        } else if (a.type === 'navigate' || a.type === 'open_tab') {
           value = a.url;
+        } else if (a.type === 'copy') {
+          value = a.value;
         } else if (a.type === 'set_code') {
           value = a.value;
         }
@@ -1206,7 +1552,14 @@ async function runTask(instruction, mode) {
           counts.skipped++;
           continue;
         }
+        if (a.type === 'paste' && (value == null || value === '')) {
+          card.set(i, 'skipped', 'clipboard is empty');
+          steps.push(`SKIPPED ${describeStep(a, el)}: clipboard is empty — copy text first`);
+          counts.skipped++;
+          continue;
+        }
 
+        ctx.clipboard = agentClipboard;
         const risk = classify(a, el, ctx);
         if (risk.level === 'blocked') {
           card.set(i, 'skipped', risk.reason);
@@ -1233,8 +1586,11 @@ async function runTask(instruction, mode) {
         const stopWatching = changing ? watchNewTab(tabId) : null;
         const stopDl = a.type === 'click' || a.type === 'press' ? watchDownloads() : null;
         try {
-          const res = await perform(a, value, tabId);
+          const res = await perform(a, value, tabId, { originTabId, instruction, profile: prof, steps, snap, excludeOtps: [...triedOtps] });
           counts.done++;
+          if (res?.newTabId) tabId = res.newTabId;
+          if (res?.otpResult?.otp) triedOtps.add(res.otpResult.otp);
+          ctx.clipboard = agentClipboard;
           if (res?.download) downloads.push(res.download);
           if (a.type === 'click' && /\b(submit|register|sign ?up|create|apply|pay|place order)\b/i.test(el?.label || '')) submitClicked = true;
 
@@ -1256,7 +1612,7 @@ async function runTask(instruction, mode) {
               }
             }
             const after = await snapshotTab(tabId);
-            const changed = signature(after) !== sig;
+            const changed = a.type === 'open_tab' || a.type === 'switch_tab' || a.type === 'close_tab' || a.type === 'fetch_email_otp' || signature(after) !== sig;
             const outcome = changed ? `page changed → “${(after.headings[0] || after.title || '').slice(0, 60)}” ${after.url.slice(0, 100)}` : 'NO VISIBLE CHANGE';
             steps.push(`${describeStep(a, el)} → ${outcome}`);
             card.set(i, changed ? 'done' : 'failed', changed ? res?.detail : 'no visible change');
@@ -1269,7 +1625,9 @@ async function runTask(instruction, mode) {
             }
           } else {
             card.set(i, 'done', res?.detail);
-            steps.push(`${describeStep(a, el)} → ok`);
+            if (a.type === 'read_text' && res?.text) steps.push(`READ TEXT: "${res.text.slice(0, 800)}"`);
+            else if (a.type === 'copy' && res?.copied) steps.push(`COPIED ${res.copied.length} chars to clipboard`);
+            else steps.push(`${describeStep(a, el)} → ok`);
           }
         } catch (e) {
           stopWatching?.();
@@ -1280,8 +1638,32 @@ async function runTask(instruction, mode) {
           lastError = e.message;
           steps.push(`FAILED ${describeStep(a, el)}: ${e.message}`);
           for (let j = i + 1; j < plan.actions.length; j++) card.set(j, 'skipped', 're-planning after the failure');
-          // A locked-down editor needs one real click from the user to give the page focus — ask right away.
-          if (a.type === 'set_code' && /Click into the editor/.test(e.message)) {
+          // Autonomous recovery hints so the AI fixes transient DOM/overlay/option errors itself
+          if (/no longer on the page|not in ELEMENTS/i.test(e.message)) {
+            nextSnap = null;
+            await sleep(450);
+            steps.push('(the page DOM updated dynamically — pick the new element from the fresh ELEMENTS list)');
+          } else if (/covered|intercepted/i.test(e.message)) {
+            steps.push('(an overlay or popup is covering the target — close/dismiss the popup or scroll first)');
+          } else if (/No option matching/i.test(e.message)) {
+            steps.push('(pick one of the exact option labels listed in the error above)');
+          }
+          if (a.type === 'fetch_email_otp') {
+            const r = await askUser(`${e.message}\nEnter the OTP on the page (or type it below) and press Continue.`);
+            if (r.action === 'stop') { stopRequested = true; status = 'stopped'; }
+            else {
+              failStreak = 0;
+              if (r.answer) {
+                const otpMatch = r.answer.match(/\b([A-Za-z0-9]{4,8})\b/)?.[1];
+                if (otpMatch && otpScreen?.otpEl) {
+                  await perform({ type: 'paste', target: otpScreen.otpEl.id, otp: true }, otpMatch, tabId, { originTabId, instruction, profile: prof, steps, snap }).catch(() => {});
+                }
+                steps.push(`USER HINT: "${r.answer}"`);
+              } else {
+                steps.push('user handled OTP manually — re-check the page');
+              }
+            }
+          } else if (a.type === 'set_code' && /Click into the editor/.test(e.message)) {
             const r = await askUser('This site’s code editor only accepts input when the page is focused. Click once inside the code editor, then press Continue and I’ll write the solution.');
             if (r.action === 'stop') { stopRequested = true; status = 'stopped'; }
             else { failStreak = 0; steps.push('user clicked into the code editor — retry set_code now'); }
@@ -1501,6 +1883,7 @@ function renderSettings() {
   $('#defaultMode').value = draft.mode;
   $('#realInput').checked = draft.realInput !== false;
   $('#vision').checked = draft.vision !== false;
+  $('#autoOtp').checked = draft.autoOtp !== false;
   $('#theme').value = draft.theme || 'system';
   renderProviderFields();
 }
@@ -1525,6 +1908,7 @@ function readProviderFields() {
   draft.mode = $('#defaultMode').value;
   draft.realInput = $('#realInput').checked;
   draft.vision = $('#vision').checked;
+  draft.autoOtp = $('#autoOtp').checked;
   draft.theme = $('#theme').value;
 }
 

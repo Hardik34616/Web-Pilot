@@ -54,6 +54,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const modelCache = {};   // provider → { key, models }
 const sticky = {};       // provider → last model that worked this session
 const cooldown = {};     // "provider:model" → timestamp until which the model is rate-limited
+let stickyProvider = null; // last provider that worked this session
 
 class AIError extends Error {
   // kind: ratelimit | transient | unavailable | auth | jsonmode | other
@@ -209,19 +210,22 @@ export async function visionModelsFor(settings) {
 }
 
 export function resetProviderCache() {
+  stickyProvider = null;
   for (const o of [modelCache, sticky, cooldown]) for (const k of Object.keys(o)) delete o[k];
 }
 
 /**
  * Ask the active provider for JSON.
- * Rate-limited models are skipped instantly (with a cooldown); overloaded ones get one quick retry.
+ * Sticks to the working provider & model; only switches when a model is unavailable or genuinely rate-limited.
  */
 export async function generateJSON(settings, prompt, onNotice, opts = {}) {
   const main = providerOf(settings);
-  // The chosen provider first, then any other provider the user saved a key for.
-  let order = [main, ...Object.keys(PROVIDERS).filter((id) => id !== main && (settings.keys?.[id] || '').trim())];
-  // With a screenshot, providers that have image-capable models go first, so the AI can actually see the page.
-  if (opts.image) {
+  const configured = Object.keys(PROVIDERS).filter((id) => (settings.keys?.[id] || '').trim());
+  // Stick to the last working provider first (if configured), then the selected main provider, then others.
+  let order = [...new Set([stickyProvider, main, ...configured].filter((id) => id && configured.includes(id)))];
+  if (!order.length) order = [main];
+  // Only prioritize vision-capable providers before we have a working stickyProvider.
+  if (opts.image && !stickyProvider) {
     const sees = {};
     for (const id of order) {
       const models = await availableModels(id, (settings.keys?.[id] || '').trim()).catch(() => []);
@@ -233,9 +237,12 @@ export async function generateJSON(settings, prompt, onNotice, opts = {}) {
   for (const id of order) {
     try {
       const isLast = id === order[order.length - 1];
-      return await generateWithProvider(id, settings, prompt, onNotice, { ...opts, allowWait: isLast });
+      const res = await generateWithProvider(id, settings, prompt, onNotice, { ...opts, allowWait: isLast });
+      stickyProvider = id;
+      return res;
     } catch (e) {
       lastErr = e;
+      if (stickyProvider === id) stickyProvider = null;
       const next = order[order.indexOf(id) + 1];
       if (next) onNotice?.(`${PROVIDERS[id].name} ${e.isAuth ? 'rejected its key' : 'is busy'} — switching to ${PROVIDERS[next].name}…`);
     }
@@ -265,8 +272,12 @@ async function generateWithProvider(id, settings, prompt, onNotice, { maxTokens 
     candidates = [soonest];
   }
 
-  // With a screenshot, try models that can see first; others still get the text.
-  if (image) candidates = [...candidates.filter(isVisionModel), ...candidates.filter((m) => !isVisionModel(m))];
+  // Keep the sticky working model first so we don't ping-pong between text and vision models every step.
+  if (image) {
+    const pinned = sticky[id] && candidates.includes(sticky[id]) ? [sticky[id]] : [];
+    const rest = candidates.filter((m) => m !== sticky[id]);
+    candidates = [...pinned, ...rest.filter(isVisionModel), ...rest.filter((m) => !isVisionModel(m))];
+  }
 
   const errors = [];
   for (const model of candidates) {
@@ -282,6 +293,11 @@ async function generateWithProvider(id, settings, prompt, onNotice, { maxTokens 
         if (e.kind === 'auth') { const err = new Error(`${p.name} rejected the API key: ${e.message}`); err.isAuth = true; throw err; }
         errors.push(`${model}: ${e.message}`);
         if (e.kind === 'transient' && attempt === 1) { await sleep(700); continue; }
+        // If our proven sticky model hits a brief burst rate-limit, wait briefly once instead of immediately switching away.
+        if (e.kind === 'ratelimit' && model === sticky[id] && attempt === 1 && (e.retryAfter || 0) <= 4) {
+          await sleep(Math.max((e.retryAfter || 1.5) * 1000, 1200));
+          continue;
+        }
         if (e.kind === 'ratelimit') cooldown[`${id}:${model}`] = Date.now() + Math.max(e.retryAfter || 0, 8) * 1000;
         if (e.kind === 'unavailable') cooldown[`${id}:${model}`] = Date.now() + 3600 * 1000;
         if (sticky[id] === model) delete sticky[id];
