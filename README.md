@@ -184,5 +184,6 @@ Ask, for example, *"Send an email to prof@college.edu with the subject Extension
 
 ## Appearance
 - Used Glassmorphism for Modern Effects
+- Added Liquid glass like gradient rotation effect
 
 Settings → **Theme**: **System** (follows the OS), **Light** or **Dark**. Both themes come from the same design tokens in `sidepanel.css`. The choice is saved, and `theme-init.js` applies it before the first paint, so the panel never flashes the wrong theme.
