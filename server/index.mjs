@@ -378,15 +378,54 @@ async function handleCreateDub(req, res, origin, ip) {
   }, origin);
 }
 
-async function fetchSegmentsOptional(dubbingId, lang) {
-  try {
-    const r = await fetchElevenLabs(`/dubbing/${encodeURIComponent(dubbingId)}/transcripts/${encodeURIComponent(lang)}/format/json`, { timeoutMs: 10_000 });
-    if (!r.ok) return null;
-    const j = await r.json();
-    return Array.isArray(j?.segments) ? j.segments : Array.isArray(j) ? j : null;
-  } catch {
-    return null;
+function parseSrtOrVtt(raw) {
+  const blocks = String(raw || '').replace(/\r/g, '').trim().split(/\n{2,}/);
+  const segs = [];
+  const toSec = (ts) => {
+    const m = ts.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/);
+    if (!m) return 0;
+    const h = Number(m[1] || 0), min = Number(m[2]), s = Number(m[3]), ms = Number(m[4].padEnd(3, '0'));
+    return h * 3600 + min * 60 + s + ms / 1000;
+  };
+  for (const b of blocks) {
+    const lines = b.split('\n').map((l) => l.trim()).filter(Boolean);
+    const tsIdx = lines.findIndex((l) => l.includes('-->'));
+    if (tsIdx === -1) continue;
+    const [a, c] = lines[tsIdx].split('-->').map((x) => x.trim().split(' ')[0]);
+    const text = lines.slice(tsIdx + 1).join(' ').replace(/<[^>]+>/g, '').trim();
+    if (!text) continue;
+    segs.push({ start_s: toSec(a), end_s: toSec(c), text });
   }
+  return segs.length ? segs : null;
+}
+
+async function fetchSegmentsOptional(dubbingId, lang) {
+  const id = encodeURIComponent(dubbingId);
+  const lc = encodeURIComponent(lang);
+  const candidates = [
+    { path: `/dubbing/${id}/transcript/${lc}?format_type=json`, kind: 'json' },
+    { path: `/dubbing/${id}/transcripts/${lc}/format/json`, kind: 'json' },
+    { path: `/dubbing/${id}/transcript/${lc}?format_type=srt`, kind: 'srt' },
+    { path: `/dubbing/${id}/transcripts/${lc}/format/srt`, kind: 'srt' },
+  ];
+  for (const c of candidates) {
+    try {
+      const r = await fetchElevenLabs(c.path, { timeoutMs: 10_000 });
+      if (!r.ok) continue;
+      if (c.kind === 'json') {
+        const j = await r.json();
+        const arr = Array.isArray(j?.segments) ? j.segments : Array.isArray(j) ? j : null;
+        if (arr && arr.length) return arr;
+      } else {
+        const txt = await r.text();
+        const arr = parseSrtOrVtt(txt);
+        if (arr && arr.length) return arr;
+      }
+    } catch {
+      // try next format
+    }
+  }
+  return null;
 }
 
 async function handleGetStatus(req, res, origin, dubbingId) {
@@ -515,6 +554,11 @@ export function createServer() {
       }
       if (req.method === 'POST' && pathname === '/api/dubbing') {
         return await handleCreateDub(req, res, origin, ip);
+      }
+      const trMatch = pathname.match(/^\/api\/dubbing\/([^/]+)\/transcript\/([^/]+)$/);
+      if (req.method === 'GET' && trMatch) {
+        const segments = await fetchSegmentsOptional(decodeURIComponent(trMatch[1]), decodeURIComponent(trMatch[2]));
+        return sendJson(res, 200, { segments: segments || [] }, origin);
       }
       const audioMatch = pathname.match(/^\/api\/dubbing\/([^/]+)\/audio\/([^/]+)$/);
       if (req.method === 'GET' && audioMatch) {

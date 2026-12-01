@@ -887,6 +887,12 @@
       else if (msg.op === 'setVolume') {
         if (uiRefs.volSlider) uiRefs.volSlider.value = msg.volume;
         player.setVolume(msg.volume);
+      } else if (msg.op === 'seek' && typeof msg.time === 'number') {
+        const t = Math.max(0, msg.time);
+        if (player.video) player.video.currentTime = t;
+        if (player.audio && player.audioLoaded) {
+          try { player.audio.currentTime = t; } catch {}
+        }
       } else if (msg.op === 'openDrawer') {
         drawerOpen = true;
         renderUI();
@@ -896,7 +902,14 @@
     }
     if (msg.cmd === 'dub:probe') {
       const parsed = parseYouTubeLocation(location.href);
-      sendResponse({ ok: true, video: parsed ? readVideoMeta(parsed) : null, audioMode: player.audioMode, syncStatus: player.syncStatus });
+      sendResponse({
+        ok: true,
+        video: parsed ? readVideoMeta(parsed) : null,
+        audioMode: player.audioMode,
+        syncStatus: player.syncStatus,
+        currentTime: player.video ? player.video.currentTime : 0,
+        paused: player.video ? player.video.paused : true,
+      });
       return;
     }
   });

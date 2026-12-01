@@ -299,8 +299,25 @@
           <input id="dubVolume" type="range" min="0" max="1" step="0.05" value="1" />
         </label>
         <div class="dub-segments" id="dubSegmentsBox" hidden>
-          <div class="label">Translated segments</div>
-          <div id="dubSegmentsList"></div>
+          <div class="dub-tr-head">
+            <div class="dub-tr-title">
+              <span class="label">Transcript</span>
+              <span class="dub-tr-count" id="dubTrCount"></span>
+            </div>
+            <div class="dub-tr-actions">
+              <button id="dubTrLangDub" class="dub-tr-pill active" type="button">Dubbed</button>
+              <button id="dubTrLangSrc" class="dub-tr-pill" type="button">Original</button>
+              <button id="dubTrAutoScroll" class="dub-tr-pill active" type="button" title="Auto-scroll with video">Follow</button>
+              <button id="dubTrCopy" class="dub-tr-pill" type="button" title="Copy transcript">Copy</button>
+              <button id="dubTrDownload" class="dub-tr-pill" type="button" title="Download SRT">SRT</button>
+            </div>
+          </div>
+          <input id="dubTrSearch" class="dub-tr-search" type="search" placeholder="Search transcript…" hidden />
+          <div id="dubSegmentsList" class="dub-tr-list"></div>
+          <div id="dubTrEmpty" class="dub-tr-empty" hidden>
+            <span id="dubTrEmptyText">Transcript not loaded yet.</span>
+            <button id="dubTrFetch" class="small" type="button">Load transcript</button>
+          </div>
         </div>
       </div>
 

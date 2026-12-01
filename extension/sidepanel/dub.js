@@ -20,11 +20,62 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isConnErr = (e) => /receiving end|could not establish connection|message port closed/i.test(e?.message || '');
 
+function fmtTime(sec) {
+  const t = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(t / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  const s = t % 60;
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function parseSrtOrVtt(raw) {
+  const blocks = String(raw || '').replace(/\r/g, '').trim().split(/\n{2,}/);
+  const segs = [];
+  const toSec = (ts) => {
+    const m = ts.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/);
+    if (!m) return 0;
+    const h = Number(m[1] || 0), min = Number(m[2]), s = Number(m[3]), ms = Number(m[4].padEnd(3, '0'));
+    return h * 3600 + min * 60 + s + ms / 1000;
+  };
+  for (const b of blocks) {
+    const lines = b.split('\n').map((l) => l.trim()).filter(Boolean);
+    const tsIdx = lines.findIndex((l) => l.includes('-->'));
+    if (tsIdx === -1) continue;
+    const [a, c] = lines[tsIdx].split('-->').map((x) => x.trim().split(' ')[0]);
+    const text = lines.slice(tsIdx + 1).join(' ').replace(/<[^>]+>/g, '').trim();
+    if (!text) continue;
+    segs.push({ start_s: toSec(a), end_s: toSec(c), text });
+  }
+  return segs.length ? segs : null;
+}
+
+function toSrt(segs) {
+  const srtTs = (sec) => {
+    const msTotal = Math.max(0, Math.round((Number(sec) || 0) * 1000));
+    const h = Math.floor(msTotal / 3600000);
+    const m = Math.floor((msTotal % 3600000) / 60000);
+    const s = Math.floor((msTotal % 60000) / 1000);
+    const ms = msTotal % 1000;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+  };
+  return (segs || []).map((seg, i) => {
+    const start = seg.start_s ?? 0;
+    const end = seg.end_s ?? (start + 2);
+    return `${i + 1}\n${srtTs(start)} --> ${srtTs(end)}\n${seg.text || ''}`;
+  }).join('\n\n');
+}
+
 let activeTabId = null;
 let activeVideo = null;
 let dubState = null;
 let languages = DEFAULT_LANGS;
 let directPollCancelled = false;
+let trMode = 'dubbed';
+let trAutoScroll = true;
+let trQuery = '';
+let trLoading = false;
+let currentPlayTime = 0;
+let autoFetchedForDubId = '';
 
 export function initDubbingUI({ getSettings, saveSettingsObj }) {
   const langSel = $('#dubTargetLang');
@@ -86,6 +137,31 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
         const d = await (await eFetch('/dubbing', { method: 'POST', body: form })).json();
         return { dubbingId: d.dubbing_id, status: 'processing' };
       }
+      const fetchDirectTr = async (id, lang) => {
+        const eid = encodeURIComponent(id);
+        const elc = encodeURIComponent(lang);
+        for (const c of [
+          { p: `/dubbing/${eid}/transcript/${elc}?format_type=json`, k: 'json' },
+          { p: `/dubbing/${eid}/transcripts/${elc}/format/json`, k: 'json' },
+          { p: `/dubbing/${eid}/transcript/${elc}?format_type=srt`, k: 'srt' },
+          { p: `/dubbing/${eid}/transcripts/${elc}/format/srt`, k: 'srt' },
+        ]) {
+          try {
+            const r = await eFetch(c.p);
+            if (c.k === 'json') {
+              const j = await r.json();
+              const arr = Array.isArray(j?.segments) ? j.segments : Array.isArray(j) ? j : null;
+              if (arr && arr.length) return arr;
+            } else {
+              const arr = parseSrtOrVtt(await r.text());
+              if (arr && arr.length) return arr;
+            }
+          } catch {}
+        }
+        return null;
+      };
+      const tm = path.match(/^\/api\/dubbing\/([^/]+)\/transcript\/([^/]+)$/);
+      if (tm) return { segments: (await fetchDirectTr(decodeURIComponent(tm[1]), decodeURIComponent(tm[2]))) || [] };
       const am = path.match(/^\/api\/dubbing\/([^/]+)\/audio\/([^/]+)$/);
       if (am) return await eFetch(`/dubbing/${am[1]}/audio/${am[2]}`);
       const sm = path.match(/^\/api\/dubbing\/([^/]+)$/);
@@ -93,10 +169,14 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
         if (opts.method === 'DELETE') { await eFetch(`/dubbing/${sm[1]}`, { method: 'DELETE' }); return { status: 'deleted' }; }
         const m = await (await eFetch(`/dubbing/${sm[1]}`)).json();
         const raw = String(m.status || '').toLowerCase();
+        const status = raw === 'dubbed' ? 'dubbed' : raw === 'failed' ? 'failed' : 'processing';
+        const lang = m.target_languages?.[0] || '';
+        const segments = status === 'dubbed' && lang ? await fetchDirectTr(sm[1], lang) : null;
         return {
           dubbingId: sm[1],
-          status: raw === 'dubbed' ? 'dubbed' : raw === 'failed' ? 'failed' : 'processing',
+          status,
           sourceLanguage: m.source_language || null,
+          segments,
           error: m.error || null,
         };
       }
@@ -223,6 +303,46 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
     return dubState;
   }
 
+  const getActiveSegments = () => {
+    const raw = trMode === 'source' ? dubState?.sourceSegments : dubState?.segments;
+    return Array.isArray(raw) ? raw : [];
+  };
+
+  const updateActiveCue = (scrollIntoView = false) => {
+    const rows = document.querySelectorAll('#dubSegmentsList .dub-seg-row');
+    if (!rows.length) return;
+    let activeRow = null;
+    for (const row of rows) {
+      const start = Number(row.dataset.start || 0);
+      const end = Number(row.dataset.end || start + 3);
+      const isActive = currentPlayTime >= start && currentPlayTime < end;
+      row.classList.toggle('active', isActive);
+      if (isActive) activeRow = row;
+    }
+    if (scrollIntoView && trAutoScroll && activeRow) {
+      activeRow.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  };
+
+  async function loadTranscript(mode = trMode) {
+    if (!dubState?.dubbingId || trLoading) return;
+    const lang = mode === 'source' ? 'source' : (dubState.targetLang || langSel?.value || 'hi');
+    trLoading = true;
+    render();
+    try {
+      const res = await bgCall(
+        { cmd: 'dub:getTranscript', tabId: activeTabId, dubbingId: dubState.dubbingId, lang, saveToState: true },
+        () => directFetch(`/api/dubbing/${encodeURIComponent(dubState.dubbingId)}/transcript/${encodeURIComponent(lang)}`)
+      );
+      const segs = Array.isArray(res?.data?.segments) ? res.data.segments : [];
+      if (mode === 'source') dubState = { ...dubState, sourceSegments: segs };
+      else dubState = { ...dubState, segments: segs };
+    } finally {
+      trLoading = false;
+      render();
+    }
+  }
+
   const render = () => {
     const titleEl = $('#dubVideoTitle');
     const metaEl = $('#dubVideoMeta');
@@ -236,6 +356,11 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
     const uploadFallbackBtn = $('#dubUploadFallback');
     const segBox = $('#dubSegmentsBox');
     const segList = $('#dubSegmentsList');
+    const trCount = $('#dubTrCount');
+    const trSearch = $('#dubTrSearch');
+    const trEmpty = $('#dubTrEmpty');
+    const trEmptyText = $('#dubTrEmptyText');
+    const trFetchBtn = $('#dubTrFetch');
 
     if (!activeVideo) {
       titleEl.textContent = 'No YouTube video detected';
@@ -263,12 +388,44 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
     $('#dubSyncStatus').textContent = dubState?.syncStatus || (dubState?.audioMode === 'dubbed' ? 'Dubbed audio active' : 'Original audio');
     $('#dubWave').classList.toggle('playing', ready && dubState?.audioMode === 'dubbed');
 
-    const segs = Array.isArray(dubState?.segments) ? dubState.segments.slice(0, 8) : [];
-    segBox.hidden = !(ready && segs.length);
-    if (segs.length) {
-      segList.innerHTML = segs.map((s) =>
-        `<div class="dub-seg-row"><span class="t">${Math.floor(s.start_s || 0)}s</span><span>${esc(s.text || '')}</span></div>`
-      ).join('');
+    segBox.hidden = !ready;
+    if (ready) {
+      if (dubState?.dubbingId && !dubState?.segments?.length && autoFetchedForDubId !== dubState.dubbingId && !trLoading) {
+        autoFetchedForDubId = dubState.dubbingId;
+        setTimeout(() => loadTranscript('dubbed'), 0);
+      }
+      const allSegs = getActiveSegments();
+      const q = trQuery.trim().toLowerCase();
+      const segs = q ? allSegs.filter((s) => String(s.text || '').toLowerCase().includes(q)) : allSegs;
+
+      $('#dubTrLangDub')?.classList.toggle('active', trMode !== 'source');
+      $('#dubTrLangSrc')?.classList.toggle('active', trMode === 'source');
+      $('#dubTrAutoScroll')?.classList.toggle('active', trAutoScroll);
+
+      if (trCount) trCount.textContent = allSegs.length ? `${allSegs.length} lines` : '';
+      if (trSearch) trSearch.hidden = allSegs.length < 6;
+
+      if (segs.length) {
+        trEmpty.hidden = true;
+        segList.innerHTML = segs.map((s) => {
+          const start = Number(s.start_s || 0);
+          const end = Number(s.end_s ?? (start + 3));
+          const spk = s.speaker_id ? `<span class="spk">${esc(s.speaker_id.replace(/^speaker_?/i, 'S'))}</span>` : '';
+          return `<button type="button" class="dub-seg-row" data-start="${start}" data-end="${end}"><span class="t">${fmtTime(start)}</span><span>${spk}${esc(s.text || '')}</span></button>`;
+        }).join('');
+        updateActiveCue(false);
+      } else {
+        segList.innerHTML = '';
+        trEmpty.hidden = false;
+        if (trEmptyText) {
+          trEmptyText.textContent = trLoading
+            ? 'Loading transcript…'
+            : q
+              ? 'No matching transcript lines.'
+              : 'Transcript not loaded yet.';
+        }
+        if (trFetchBtn) trFetchBtn.hidden = trLoading || !!q;
+      }
     }
 
     errBox.hidden = !hasErr;
@@ -399,6 +556,73 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
     if (!activeTabId) return;
     chrome.tabs.sendMessage(activeTabId, { cmd: 'dub:control', op: 'setVolume', volume: e.target.value }).catch(() => {});
   });
+
+  $('#dubSegmentsList')?.addEventListener('click', (e) => {
+    const row = e.target.closest('.dub-seg-row');
+    if (!row || !activeTabId) return;
+    const t = Number(row.dataset.start || 0);
+    currentPlayTime = t;
+    updateActiveCue(false);
+    chrome.tabs.sendMessage(activeTabId, { cmd: 'dub:control', op: 'seek', time: t }).catch(() => {});
+  });
+
+  $('#dubTrLangDub')?.addEventListener('click', () => {
+    trMode = 'dubbed';
+    if (!dubState?.segments?.length) loadTranscript('dubbed');
+    else render();
+  });
+
+  $('#dubTrLangSrc')?.addEventListener('click', () => {
+    trMode = 'source';
+    if (!dubState?.sourceSegments?.length) loadTranscript('source');
+    else render();
+  });
+
+  $('#dubTrAutoScroll')?.addEventListener('click', () => {
+    trAutoScroll = !trAutoScroll;
+    render();
+  });
+
+  $('#dubTrFetch')?.addEventListener('click', () => loadTranscript(trMode));
+
+  $('#dubTrSearch')?.addEventListener('input', (e) => {
+    trQuery = e.target.value || '';
+    render();
+  });
+
+  $('#dubTrCopy')?.addEventListener('click', async () => {
+    const segs = getActiveSegments();
+    if (!segs.length) return;
+    const text = segs.map((s) => `[${fmtTime(s.start_s)}] ${s.text || ''}`).join('\n');
+    await navigator.clipboard.writeText(text).catch(() => {});
+    const btn = $('#dubTrCopy');
+    if (btn) { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy'; }, 1400); }
+  });
+
+  $('#dubTrDownload')?.addEventListener('click', () => {
+    const segs = getActiveSegments();
+    if (!segs.length) return;
+    const srt = toSrt(segs);
+    const blob = new Blob([srt], { type: 'application/x-subtitles' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const lang = trMode === 'source' ? 'source' : (dubState?.targetLang || 'dubbed');
+    a.href = url;
+    a.download = `${(activeVideo?.videoId || 'webpilot-dub')}-${lang}.srt`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  setInterval(async () => {
+    if (!activeTabId || dubState?.status !== 'ready') return;
+    const dubTab = $('#tab-dub');
+    if (dubTab && dubTab.hidden) return;
+    const probe = await chrome.tabs.sendMessage(activeTabId, { cmd: 'dub:probe' }).catch(() => null);
+    if (probe?.ok && typeof probe.currentTime === 'number') {
+      currentPlayTime = probe.currentTime;
+      updateActiveCue(!probe.paused);
+    }
+  }, 500);
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.cmd === 'dub:state' && (!activeTabId || msg.tabId === activeTabId)) {

@@ -79,6 +79,55 @@ async function directElevenFetch(endpoint, cfg, opts = {}) {
   return res;
 }
 
+function parseSrtOrVtt(raw) {
+  const blocks = String(raw || '').replace(/\r/g, '').trim().split(/\n{2,}/);
+  const segs = [];
+  const toSec = (ts) => {
+    const m = ts.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/);
+    if (!m) return 0;
+    const h = Number(m[1] || 0), min = Number(m[2]), s = Number(m[3]), ms = Number(m[4].padEnd(3, '0'));
+    return h * 3600 + min * 60 + s + ms / 1000;
+  };
+  for (const b of blocks) {
+    const lines = b.split('\n').map((l) => l.trim()).filter(Boolean);
+    const tsIdx = lines.findIndex((l) => l.includes('-->'));
+    if (tsIdx === -1) continue;
+    const [a, c] = lines[tsIdx].split('-->').map((x) => x.trim().split(' ')[0]);
+    const text = lines.slice(tsIdx + 1).join(' ').replace(/<[^>]+>/g, '').trim();
+    if (!text) continue;
+    segs.push({ start_s: toSec(a), end_s: toSec(c), text });
+  }
+  return segs.length ? segs : null;
+}
+
+async function fetchElevenTranscript(dubbingId, lang, cfg) {
+  const id = encodeURIComponent(dubbingId);
+  const lc = encodeURIComponent(lang);
+  const candidates = [
+    { path: `/dubbing/${id}/transcript/${lc}?format_type=json`, kind: 'json' },
+    { path: `/dubbing/${id}/transcripts/${lc}/format/json`, kind: 'json' },
+    { path: `/dubbing/${id}/transcript/${lc}?format_type=srt`, kind: 'srt' },
+    { path: `/dubbing/${id}/transcripts/${lc}/format/srt`, kind: 'srt' },
+  ];
+  for (const c of candidates) {
+    try {
+      const r = await directElevenFetch(c.path, cfg);
+      if (c.kind === 'json') {
+        const j = await r.json();
+        const arr = Array.isArray(j?.segments) ? j.segments : Array.isArray(j) ? j : null;
+        if (arr && arr.length) return arr;
+      } else {
+        const txt = await r.text();
+        const arr = parseSrtOrVtt(txt);
+        if (arr && arr.length) return arr;
+      }
+    } catch {
+      // try next format
+    }
+  }
+  return null;
+}
+
 async function backendFetch(path, opts = {}) {
   const cfg = await getDubSettings();
   if (cfg.elevenLabsKey) {
@@ -124,6 +173,11 @@ async function backendFetch(path, opts = {}) {
       const d = await r.json();
       return { dubbingId: d.dubbing_id, status: 'processing', expectedDurationSec: d.expected_duration_sec ?? null };
     }
+    const trMatch = path.match(/^\/api\/dubbing\/([^/]+)\/transcript\/([^/]+)$/);
+    if (trMatch) {
+      const segments = await fetchElevenTranscript(decodeURIComponent(trMatch[1]), decodeURIComponent(trMatch[2]), cfg);
+      return { segments: segments || [] };
+    }
     const audioMatch = path.match(/^\/api\/dubbing\/([^/]+)\/audio\/([^/]+)$/);
     if (audioMatch) {
       return await directElevenFetch(`/dubbing/${audioMatch[1]}/audio/${audioMatch[2]}`, cfg);
@@ -141,11 +195,7 @@ async function backendFetch(path, opts = {}) {
       const lang = meta.target_languages?.[0] || '';
       let segments = null;
       if (status === 'dubbed' && lang) {
-        try {
-          const tr = await directElevenFetch(`/dubbing/${statusMatch[1]}/transcripts/${encodeURIComponent(lang)}/format/json`, cfg);
-          const tj = await tr.json();
-          segments = Array.isArray(tj?.segments) ? tj.segments : Array.isArray(tj) ? tj : null;
-        } catch {}
+        segments = await fetchElevenTranscript(statusMatch[1], lang, cfg);
       }
       return {
         dubbingId: statusMatch[1],
@@ -473,6 +523,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       switch (msg.cmd) {
         case 'dub:getHealth':
           return sendResponse({ ok: true, data: await backendFetch('/api/health') });
+        case 'dub:getTranscript': {
+          const data = await backendFetch(`/api/dubbing/${encodeURIComponent(msg.dubbingId)}/transcript/${encodeURIComponent(msg.lang)}`);
+          if (tabId && msg.saveToState !== false) {
+            const prev = tabStates.get(tabId);
+            if (prev && prev.dubbingId === msg.dubbingId) {
+              setTabState(tabId, msg.lang === 'source' ? { sourceSegments: data.segments || [] } : { segments: data.segments || [] });
+            }
+          }
+          return sendResponse({ ok: true, data });
+        }
         case 'dub:getLanguages':
           return sendResponse({ ok: true, data: await backendFetch('/api/dubbing/languages') });
         case 'dub:getState':
