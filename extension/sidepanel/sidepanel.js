@@ -9,6 +9,7 @@ import * as cdp from './input.js';
 import { icon } from './icons.js';
 import { detectOtpScreen, runEmailOtpFlow } from './otp.js';
 import { initDubbingUI } from './dub.js';
+import { initVoiceAgent } from './voice.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -16,7 +17,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let settings, profile, askKeys, workflows, history;
-let running = false, stopRequested = false, pendingApproval = null, lastModelNotice = null, typewriter = null, dubUI = null;
+let running = false, stopRequested = false, pendingApproval = null, lastModelNotice = null, typewriter = null, dubUI = null, voiceUI = null;
 
 // ======================================================================
 // Init
@@ -45,7 +46,12 @@ async function init() {
   $('#log').addEventListener('click', (e) => {
     const c = e.target.closest('.chip');
     if (!c) return;
-    task.value = c.dataset.prompt || c.textContent.trim();
+    const prompt = c.dataset.prompt || c.textContent.trim();
+    if (voiceUI?.isActive()) {
+      if (!running && prompt) runTask(prompt, currentMode());
+      return;
+    }
+    task.value = prompt;
     autoGrow();
     typewriter?.stop();
     task.focus();
@@ -80,7 +86,29 @@ async function init() {
   // dubbing studio
   dubUI = initDubbingUI({
     getSettings: () => settings,
-    saveSettingsObj: async (s) => { settings = s; await store.set('settings', settings); renderSettings(); },
+    saveSettingsObj: async (s) => {
+      settings = s;
+      await store.set('settings', settings);
+      renderSettings();
+      voiceUI?.onSettingsUpdated();
+    },
+  });
+
+  // voice agent (shares ElevenLabs API key saved in Dub tab)
+  voiceUI = initVoiceAgent({
+    getSettings: () => settings,
+    isRunning: () => running,
+    hasPendingApproval: () => !!pendingApproval,
+    answerPendingApproval: (d) => pendingApproval?.(d),
+    onRunGoal: (text) => runTask(text, currentMode()),
+    onStopTask: () => requestStop(),
+    onClearChat: () => $('#clearLog')?.click(),
+    onShowTab: (name) => showTab(name),
+    onSetTheme: (t) => {
+      settings.theme = t;
+      store.set('settings', settings);
+      applyTheme(t);
+    },
   });
 
   // workflows / history
@@ -376,6 +404,7 @@ function askUser(question, { continueLabel = 'Done — continue' } = {}) {
     ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); finish('continue'); } });
     pendingApproval = finish;
     updateStatus('Waiting for you');
+    voiceUI?.notifyNeedsUser(question);
     ta.focus();
   });
 }
@@ -1711,6 +1740,7 @@ async function runTask(instruction, mode) {
   setActivity(['achieved', 'completed'].includes(status) ? 'done' : 'warn',
     { achieved: 'Task completed', completed: 'Task completed', stopped: 'Stopped', 'needs-help': 'Needs your help', blocked: 'Can’t be done here', 'step-limit': 'Paused', error: 'Error' }[status] || 'Finished');
   stopRequested = false;
+  voiceUI?.notifyTaskFinished(status, note);
 
   history.unshift({
     time: Date.now(), url: tab.url, title: tab.title, instruction, mode, status, counts,
