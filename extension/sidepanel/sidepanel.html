@@ -100,6 +100,36 @@
 
   <!-- ================= AGENT ================= -->
   <section class="panel active" id="tab-agent">
+    <div id="devContextCard" class="dev-context" hidden>
+      <div class="dev-ctx-top">
+        <div class="dev-ctx-brand">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5M13.2 5.5l-2.4 13"/>
+          </svg>
+          <span class="dev-ctx-badge">Developer Mode</span>
+          <span class="dev-ctx-repo" id="devRepoName">owner/repo</span>
+          <span class="dev-ctx-branch" id="devRepoBranch">main</span>
+        </div>
+        <div class="dev-ctx-tools">
+          <button id="devRefreshBtn" class="dev-ic-btn" type="button" title="Refresh Git & GitHub status" aria-label="Refresh Developer Context">↻</button>
+          <button id="devCollapseBtn" class="dev-ic-btn" type="button" title="Collapse/expand Developer Mode bar" aria-label="Toggle Developer Mode bar">▾</button>
+        </div>
+      </div>
+      <div class="dev-ctx-body">
+        <div class="dev-ctx-status">
+          <span id="devGhBadge" class="dev-pill ok">GitHub · Public</span>
+          <span id="devGitBadge" class="dev-pill">Local Git offline</span>
+        </div>
+        <div class="dev-ctx-actions">
+          <button id="devActChanges" class="dev-act" type="button">Analyze changes</button>
+          <button id="devActCommit" class="dev-act" type="button">Commit message</button>
+          <button id="devActReadme" class="dev-act" type="button">Personalized README</button>
+          <button id="devActFreshness" class="dev-act" type="button">Doc freshness</button>
+          <button id="devActPr" class="dev-act" type="button">Summarize PR</button>
+        </div>
+      </div>
+    </div>
+
     <div id="voiceStage" class="voice-stage" data-phase="idle">
       <svg class="voice-ribbons" viewBox="0 0 420 200" preserveAspectRatio="none" aria-hidden="true">
         <defs>
@@ -561,6 +591,9 @@
       </label>
       <label class="field"><span>Backend access token <em>(optional)</em></span>
         <input id="dubBackendToken" type="password" placeholder="Optional WEBPILOT_BACKEND_TOKEN" autocomplete="off" />
+      </label>
+      <label class="field"><span>GitHub token <em>(optional — private repos &amp; Developer Mode)</em></span>
+        <input id="githubToken" type="password" placeholder="ghp_… or github_pat_…" autocomplete="off" />
       </label>
       <div class="row">
         <button id="testDubBackend" class="ghost" type="button">Test backend</button>

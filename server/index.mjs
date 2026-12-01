@@ -5,10 +5,21 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import {
+  WHACKIEST_CATEGORIES,
+  classifyStagedDiff,
+  scanLocalRepo,
+  generatePersonalizedReadme,
+  checkDocumentationFreshness,
+  tryGit,
+} from '../dev/webpilot-dev.mjs';
+import { installHooksIntoRepo } from '../dev/install-hooks.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..');
 const ENV_PATH = path.join(__dirname, '.env');
 loadDotEnv(ENV_PATH);
 
@@ -529,6 +540,52 @@ async function handleDeleteDub(req, res, origin, dubbingId) {
   sendJson(res, 200, { status: 'deleted', dubbingId }, origin);
 }
 
+function parseRemoteSlug(remoteUrl) {
+  const m = String(remoteUrl || '').match(/github\.com[:/]([^/]+\/[^/.]+?)(?:\.git)?$/i);
+  return m ? m[1] : null;
+}
+
+function resolveLocalRepo(candidate) {
+  const dir = candidate ? path.resolve(String(candidate)) : DEFAULT_REPO_ROOT;
+  const top = tryGit(dir, ['rev-parse', '--show-toplevel'], '');
+  return top ? path.resolve(top) : null;
+}
+
+function readGitDiffState(repoRoot) {
+  const stagedRaw = tryGit(repoRoot, ['diff', '--cached', '--name-status'], '');
+  const stagedFiles = stagedRaw.split(/\r?\n/).filter(Boolean).map((line) => {
+    const [status, ...rest] = line.split(/\s+/);
+    return { status, path: rest.join(' ') };
+  });
+  const porcelain = tryGit(repoRoot, ['status', '--porcelain'], '');
+  const unstagedFiles = porcelain
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .filter((l) => l[1] !== ' ' && l[1] !== undefined || l.startsWith('??'))
+    .map((l) => ({ status: l.slice(0, 2).trim(), path: l.slice(3).trim() }));
+  const stat = tryGit(repoRoot, ['diff', '--cached', '--stat'], '');
+  const diff = tryGit(repoRoot, ['diff', '--cached', '-U3'], '');
+  const branch = tryGit(repoRoot, ['branch', '--show-current'], 'HEAD');
+  const remoteUrl = tryGit(repoRoot, ['remote', 'get-url', 'origin'], '');
+  const recentCommits = tryGit(repoRoot, ['log', '-n', '6', '--oneline'], '').split(/\r?\n/).filter(Boolean);
+  const hookPath = path.join(repoRoot, '.git', 'hooks', 'pre-commit');
+  const hookInstalled = fs.existsSync(hookPath) && fs.readFileSync(hookPath, 'utf8').includes('WebPilot');
+  return {
+    repoRoot,
+    repoSlug: parseRemoteSlug(remoteUrl) || path.basename(repoRoot),
+    branch,
+    remoteUrl,
+    stagedFiles,
+    unstagedFiles,
+    stagedCount: stagedFiles.length,
+    unstagedCount: unstagedFiles.length,
+    stat,
+    diff: diff.slice(0, 24_000),
+    recentCommits,
+    hookInstalled,
+  };
+}
+
 export function createServer() {
   return http.createServer(async (req, res) => {
     const origin = req.headers.origin || '';
@@ -571,6 +628,111 @@ export function createServer() {
       if (jobMatch && req.method === 'DELETE') {
         return await handleDeleteDub(req, res, origin, decodeURIComponent(jobMatch[1]));
       }
+
+      // ---------- WebPilot: Developer Mode Local Git & README Bridge ----------
+      if (req.method === 'GET' && pathname === '/api/dev/status') {
+        const repoRoot = resolveLocalRepo(url.searchParams.get('repoPath'));
+        if (!repoRoot) return sendJson(res, 200, { ok: true, isRepo: false, defaultRoot: DEFAULT_REPO_ROOT }, origin);
+        const st = readGitDiffState(repoRoot);
+        return sendJson(res, 200, {
+          ok: true,
+          isRepo: true,
+          repoRoot: st.repoRoot,
+          repoSlug: st.repoSlug,
+          branch: st.branch,
+          remoteUrl: st.remoteUrl,
+          stagedCount: st.stagedCount,
+          unstagedCount: st.unstagedCount,
+          stagedFiles: st.stagedFiles,
+          unstagedFiles: st.unstagedFiles.slice(0, 25),
+          hookInstalled: st.hookInstalled,
+          categories: WHACKIEST_CATEGORIES,
+        }, origin);
+      }
+      if (req.method === 'GET' && pathname === '/api/dev/staged') {
+        const repoRoot = resolveLocalRepo(url.searchParams.get('repoPath'));
+        if (!repoRoot) return sendJson(res, 404, { error: 'Not inside a Git repository.' }, origin);
+        const st = readGitDiffState(repoRoot);
+        return sendJson(res, 200, {
+          ok: true,
+          repoRoot: st.repoRoot,
+          repoSlug: st.repoSlug,
+          branch: st.branch,
+          files: st.stagedFiles,
+          unstagedFiles: st.unstagedFiles,
+          stat: st.stat,
+          diff: st.diff,
+          recentCommits: st.recentCommits,
+        }, origin);
+      }
+      if (req.method === 'POST' && pathname === '/api/dev/classify') {
+        const body = await readJsonBody(req, 512 * 1024);
+        const repoRoot = resolveLocalRepo(body.repoPath);
+        if (!repoRoot && !body.diff) return sendJson(res, 404, { error: 'Not inside a Git repository.' }, origin);
+        const st = repoRoot ? readGitDiffState(repoRoot) : null;
+        const payload = body.diff
+          ? { files: body.files || [], stat: body.stat || '', diff: body.diff }
+          : { files: st.stagedFiles, stat: st.stat, diff: st.diff };
+        if (!payload.files.length && !payload.diff.trim()) {
+          return sendJson(res, 400, {
+            error: 'No staged changes found in local Git. Stage files with `git add` first.',
+            code: 'NO_STAGED_CHANGES',
+            unstagedCount: st?.unstagedCount || 0,
+          }, origin);
+        }
+        const result = await classifyStagedDiff(payload, body.aiConfig || {});
+        return sendJson(res, 200, { ok: true, ...result, files: payload.files, stat: payload.stat }, origin);
+      }
+      if (req.method === 'POST' && pathname === '/api/dev/stage-all') {
+        const body = await readJsonBody(req);
+        const repoRoot = resolveLocalRepo(body.repoPath);
+        if (!repoRoot) return sendJson(res, 404, { error: 'Not inside a Git repository.' }, origin);
+        execFileSync('git', ['add', '-A'], { cwd: repoRoot, encoding: 'utf8' });
+        const st = readGitDiffState(repoRoot);
+        return sendJson(res, 200, { ok: true, stagedCount: st.stagedCount, stagedFiles: st.stagedFiles }, origin);
+      }
+      if (req.method === 'POST' && pathname === '/api/dev/commit') {
+        const body = await readJsonBody(req);
+        const repoRoot = resolveLocalRepo(body.repoPath);
+        if (!repoRoot) return sendJson(res, 404, { error: 'Not inside a Git repository.' }, origin);
+        const msg = String(body.message || '').trim();
+        if (!msg) return sendJson(res, 400, { error: 'Commit message is required.' }, origin);
+        const out = execFileSync('git', ['commit', '-m', msg], {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          env: { ...process.env, WEBPILOT_HOOK_SKIP: '1' },
+        });
+        const hash = tryGit(repoRoot, ['rev-parse', '--short', 'HEAD'], '');
+        return sendJson(res, 200, { ok: true, committed: true, hash, message: msg, output: out.trim() }, origin);
+      }
+      if (req.method === 'POST' && pathname === '/api/dev/install-hooks') {
+        const body = await readJsonBody(req);
+        const repoRoot = resolveLocalRepo(body.repoPath);
+        if (!repoRoot) return sendJson(res, 404, { error: 'Not inside a Git repository.' }, origin);
+        const installed = installHooksIntoRepo(repoRoot);
+        return sendJson(res, 200, { ok: true, ...installed }, origin);
+      }
+      if (req.method === 'POST' && pathname === '/api/dev/readme') {
+        const body = await readJsonBody(req, 512 * 1024);
+        const repoRoot = resolveLocalRepo(body.repoPath);
+        if (!repoRoot) return sendJson(res, 404, { error: 'Not inside a Git repository.' }, origin);
+        const ctx = scanLocalRepo(repoRoot);
+        const result = body.mode === 'freshness'
+          ? await checkDocumentationFreshness(ctx, body.aiConfig || {})
+          : await generatePersonalizedReadme(ctx, body.aiConfig || {}, { problemStatement: body.problemStatement || '', preserveNotes: true });
+        return sendJson(res, 200, { ok: true, repoSlug: ctx.name, ...result }, origin);
+      }
+      if (req.method === 'POST' && pathname === '/api/dev/apply-readme') {
+        const body = await readJsonBody(req, 1024 * 1024);
+        const repoRoot = resolveLocalRepo(body.repoPath);
+        if (!repoRoot) return sendJson(res, 404, { error: 'Not inside a Git repository.' }, origin);
+        const md = String(body.markdown || '').trim();
+        if (!md) return sendJson(res, 400, { error: 'README markdown content is required.' }, origin);
+        const dest = path.join(repoRoot, 'README.md');
+        fs.writeFileSync(dest, md + '\n', 'utf8');
+        return sendJson(res, 200, { ok: true, saved: dest }, origin);
+      }
+
       sendJson(res, 404, { error: 'Not found', code: 'NOT_FOUND' }, origin);
     } catch (e) {
       sendJson(res, e.status || 500, { error: sanitizeMessage(e.message), code: e.code || 'SERVER_ERROR' }, origin);

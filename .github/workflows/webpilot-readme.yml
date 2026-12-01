@@ -1,0 +1,56 @@
+name: WebPilot Personalized README Generator
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - 'README.md'
+      - '*.md'
+  workflow_dispatch:
+    inputs:
+      problem_statement:
+        description: 'Optional hackathon problem statement or project focus'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  models: read
+
+jobs:
+  update-readme:
+    if: "!contains(github.event.head_commit.message, 'scribble: update personalized README')"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Generate personalized README with WebPilot AI
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node dev/webpilot-dev.mjs readme --write --ci --problem "${{ github.event.inputs.problem_statement }}"
+
+      - name: Commit updated README if changed
+        run: |
+          if git diff --quiet README.md; then
+            echo "README.md is already up to date."
+            exit 0
+          fi
+          git config user.name "WebPilot Developer Bot"
+          git config user.email "webpilot-bot@users.noreply.github.com"
+          git add README.md
+          git commit -m "scribble: update personalized README [skip ci]"
+          git push

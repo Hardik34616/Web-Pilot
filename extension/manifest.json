@@ -12,6 +12,11 @@
       "matches": ["*://*.youtube.com/*"],
       "js": ["content/youtube-dub.js"],
       "run_at": "document_idle"
+    },
+    {
+      "matches": ["*://github.com/*"],
+      "js": ["content/github-context.js"],
+      "run_at": "document_idle"
     }
   ],
   "web_accessible_resources": [

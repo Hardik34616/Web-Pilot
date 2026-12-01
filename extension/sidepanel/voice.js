@@ -2,7 +2,7 @@
 // Reuses the ElevenLabs API key already saved in the Dub tab — zero duplicate key prompts.
 
 const ELEVEN_BASE = 'https://api.elevenlabs.io/v1';
-const DEFAULT_VOICE_ID = '21m00Tcm4TlvDq8ikWAM'; // Rachel (warm, clear assistant voice)
+const DEFAULT_VOICE_ID = 'w2VczpnpJO48HDyBg1xV'; // Amay - Professional Indian English
 const $ = (s) => document.querySelector(s);
 
 export function initVoiceAgent({
@@ -10,6 +10,9 @@ export function initVoiceAgent({
   isRunning,
   hasPendingApproval,
   answerPendingApproval,
+  hasPendingCommit,
+  onPendingCommitUtterance,
+  onDeveloperUtterance,
   onRunGoal,
   onStopTask,
   onClearChat,
@@ -34,13 +37,17 @@ export function initVoiceAgent({
   let rafId = null;
   let cachedVoiceId = DEFAULT_VOICE_ID;
 
-  // VAD state
-  let ambientRms = 0.008;
+  // VAD state (dual-threshold hysteresis + slow-decay envelope so full multi-clause sentences aren't clipped)
+  let ambientRms = 0.006;
+  let speechEnvelope = 0;
+  let speechOnFrames = 0;
   let speechDetected = false;
   let speechStartAt = 0;
   let lastLoudAt = 0;
   let listenStartedAt = 0;
   let smoothedAmp = 0;
+  const SILENCE_COMMIT_MS = 2400;
+  const MAX_UTTERANCE_MS = 45000;
 
   const getKey = () => String(getSettings().elevenLabsKey || '').trim();
 
@@ -126,17 +133,15 @@ export function initVoiceAgent({
     micAnalyser = null;
   }
 
-  async function resolveVoiceId(apiKey) {
-    if (cachedVoiceId && cachedVoiceId !== DEFAULT_VOICE_ID) return cachedVoiceId;
+  async function resolveFallbackVoiceId(apiKey) {
     try {
       const r = await fetch(`${ELEVEN_BASE}/voices`, { headers: { 'xi-api-key': apiKey } });
       if (!r.ok) return DEFAULT_VOICE_ID;
       const d = await r.json();
       const voices = Array.isArray(d.voices) ? d.voices : [];
-      if (voices.some((v) => v.voice_id === DEFAULT_VOICE_ID)) return DEFAULT_VOICE_ID;
-      if (voices[0]?.voice_id) cachedVoiceId = voices[0].voice_id;
+      if (voices[0]?.voice_id) return voices[0].voice_id;
     } catch {}
-    return cachedVoiceId;
+    return DEFAULT_VOICE_ID;
   }
 
   async function transcribeBlob(blob) {
@@ -177,8 +182,7 @@ export function initVoiceAgent({
     setStatus('speaking', 'Speaking…');
 
     try {
-      const voiceId = await resolveVoiceId(key);
-      const r = await fetch(`${ELEVEN_BASE}/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`, {
+      const ttsCall = (vid) => fetch(`${ELEVEN_BASE}/text-to-speech/${encodeURIComponent(vid)}?output_format=mp3_44100_128`, {
         method: 'POST',
         headers: {
           'xi-api-key': key,
@@ -190,6 +194,14 @@ export function initVoiceAgent({
           voice_settings: { stability: 0.45, similarity_boost: 0.78 },
         }),
       });
+      let r = await ttsCall(cachedVoiceId);
+      if (!r.ok && cachedVoiceId === DEFAULT_VOICE_ID) {
+        const fb = await resolveFallbackVoiceId(key);
+        if (fb && fb !== cachedVoiceId) {
+          cachedVoiceId = fb;
+          r = await ttsCall(fb);
+        }
+      }
       if (!r.ok) return;
       if (!active) return;
 
@@ -243,6 +255,8 @@ export function initVoiceAgent({
     chunks = [];
     utteranceAborted = false;
     speechDetected = false;
+    speechEnvelope = 0;
+    speechOnFrames = 0;
     speechStartAt = 0;
     listenStartedAt = performance.now();
     lastLoudAt = listenStartedAt;
@@ -341,6 +355,11 @@ export function initVoiceAgent({
       }
     }
 
+    // 2b. Pending Developer Mode commit review voice shortcut
+    if (hasPendingCommit && hasPendingCommit() && onPendingCommitUtterance && (await onPendingCommitUtterance(rawText))) {
+      return;
+    }
+
     // 3. Running task interruption
     if (/^(stop|cancel)(\s+(the\s+)?(task|agent|this))?$/.test(low)) {
       if (isRunning()) {
@@ -384,6 +403,11 @@ export function initVoiceAgent({
       const targetTab = map[tabMatch[1]];
       onShowTab?.(targetTab);
       await speakText(`Opened the ${targetTab} tab.`);
+      return;
+    }
+
+    // 5b. Conversational Developer Mode (commit classification, review/approve/edit, README, freshness, PR summary)
+    if (onDeveloperUtterance && (await onDeveloperUtterance(rawText))) {
       return;
     }
 
@@ -453,28 +477,45 @@ export function initVoiceAgent({
         const rms = Math.sqrt(sum / timeBuf.length);
         instantAmp = Math.min(1, rms * 5.2);
 
-        // Adaptive VAD check during live mic listening
+        // Dual-threshold hysteresis VAD during live mic listening so natural mid-sentence pauses aren't clipped
         if (phase === 'listening' || phase === 'speech') {
           const now = performance.now();
-          if (now - listenStartedAt < 350) {
-            ambientRms = ambientRms * 0.85 + rms * 0.15;
-          } else if (!speechDetected) {
-            ambientRms = ambientRms * 0.96 + Math.min(rms, 0.025) * 0.04;
+          // Smooth envelope: fast attack on syllables, slow decay across brief word gaps
+          const alpha = rms > speechEnvelope ? 0.55 : 0.12;
+          speechEnvelope += (rms - speechEnvelope) * alpha;
+
+          // Calibrate background noise ONLY when genuinely quiet (never let speech inflate threshold)
+          if (!speechDetected && rms < 0.018) {
+            ambientRms = Math.min(0.015, Math.max(0.003, ambientRms * 0.94 + rms * 0.06));
           }
-          const speechThresh = Math.max(0.017, ambientRms * 2.5);
-          if (rms > speechThresh) {
-            if (!speechDetected) {
-              speechDetected = true;
-              speechStartAt = now;
-              setStatus('speech', 'Hearing you…');
+
+          const startThresh = Math.max(0.013, ambientRms * 2.2);
+          const sustainThresh = Math.max(0.0065, ambientRms * 1.35);
+
+          if (!speechDetected) {
+            if (rms > startThresh) {
+              speechOnFrames++;
+              if (speechOnFrames >= 3) {
+                speechDetected = true;
+                speechStartAt = now;
+                lastLoudAt = now;
+                setStatus('speech', 'Hearing you…');
+                const pillText = $('#voiceComposerText');
+                if (pillText) pillText.textContent = 'Listening… (tap ■ to send)';
+              }
+            } else {
+              speechOnFrames = Math.max(0, speechOnFrames - 1);
             }
-            lastLoudAt = now;
-          } else if (speechDetected) {
-            const spokenFor = lastLoudAt - speechStartAt;
-            const silentFor = now - lastLoudAt;
-            if ((spokenFor >= 220 && silentFor >= 1250) || (now - speechStartAt >= 18000)) {
-              if (mediaRecorder && mediaRecorder.state === 'recording') {
-                mediaRecorder.stop();
+          } else {
+            if (rms > sustainThresh || speechEnvelope > sustainThresh) {
+              lastLoudAt = now;
+            } else {
+              const spokenFor = lastLoudAt - speechStartAt;
+              const silentFor = now - lastLoudAt;
+              if ((spokenFor >= 400 && silentFor >= SILENCE_COMMIT_MS) || (now - speechStartAt >= MAX_UTTERANCE_MS)) {
+                if (mediaRecorder && mediaRecorder.state === 'recording') {
+                  mediaRecorder.stop();
+                }
               }
             }
           }
@@ -719,5 +760,6 @@ export function initVoiceAgent({
     },
     notifyTaskFinished,
     notifyNeedsUser,
+    speak: (text) => (!muted && !paused && active ? speakText(text) : Promise.resolve()),
   };
 }

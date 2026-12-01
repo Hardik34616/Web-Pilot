@@ -1,0 +1,11 @@
+#!/usr/bin/env sh
+# WebPilot: Developer Mode — wHACKiest Git Hook (prepare-commit-msg)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+ENGINE="$ROOT_DIR/dev/hooks/interactive-commit.mjs"
+if [ ! -f "$ENGINE" ] && [ -n "$WEBPILOT_DEV_HOME" ]; then
+  ENGINE="$WEBPILOT_DEV_HOME/dev/hooks/interactive-commit.mjs"
+fi
+if [ -f "$ENGINE" ] && command -v node >/dev/null 2>&1; then
+  node "$ENGINE" "$1" "$2" "$3"
+fi

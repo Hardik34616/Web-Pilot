@@ -10,6 +10,7 @@ import { icon } from './icons.js';
 import { detectOtpScreen, runEmailOtpFlow } from './otp.js';
 import { initDubbingUI } from './dub.js';
 import { initVoiceAgent } from './voice.js';
+import { initDeveloperMode } from './devmode.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -17,7 +18,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let settings, profile, askKeys, workflows, history;
-let running = false, stopRequested = false, pendingApproval = null, lastModelNotice = null, typewriter = null, dubUI = null, voiceUI = null;
+let running = false, stopRequested = false, pendingApproval = null, lastModelNotice = null, typewriter = null, dubUI = null, voiceUI = null, devUI = null;
 
 // ======================================================================
 // Init
@@ -94,12 +95,34 @@ async function init() {
     },
   });
 
-  // voice agent (shares ElevenLabs API key saved in Dub tab)
+  // developer mode (GitHub context + local Git wHACKiest classifier + personalized README)
+  devUI = initDeveloperMode({
+    getSettings: () => settings,
+    saveSettingsObj: async (s) => { settings = s; await store.set('settings', settings); renderSettings(); },
+    logEl,
+    scrollLog,
+    addMsg,
+    setActivity,
+    onSpeak: (t) => (voiceUI?.isActive() ? voiceUI.speak(t) : Promise.resolve()),
+  });
+
+  // voice agent (shares ElevenLabs API key saved in Dub tab + integrates Developer Mode)
   voiceUI = initVoiceAgent({
     getSettings: () => settings,
     isRunning: () => running,
     hasPendingApproval: () => !!pendingApproval,
     answerPendingApproval: (d) => pendingApproval?.(d),
+    hasPendingCommit: () => !!devUI?.hasPendingCommit(),
+    onPendingCommitUtterance: (text) => devUI?.handlePendingCommitUtterance(text),
+    onDeveloperUtterance: async (text) => {
+      if (devUI?.hasPendingCommit() && (await devUI.handlePendingCommitUtterance(text))) return true;
+      const devIntent = devUI?.detectIntent(text);
+      if (devIntent) {
+        await devUI.executeIntent(devIntent, { speak: true });
+        return true;
+      }
+      return false;
+    },
     onRunGoal: (text) => runTask(text, currentMode()),
     onStopTask: () => requestStop(),
     onClearChat: () => $('#clearLog')?.click(),
@@ -1276,11 +1299,20 @@ const sameSite = (a, b) => { const x = hostOf(a), y = hostOf(b); return !!x && (
 // ======================================================================
 const MAX_STEPS = 40;
 
-function submitTask() {
+async function submitTask() {
   const text = $('#task').value.trim();
   if (!text || running) return;
   $('#task').value = '';
   autoGrow();
+  if (devUI?.hasPendingCommit()) {
+    addMsg('user', text);
+    if (await devUI.handlePendingCommitUtterance(text)) return;
+  }
+  const devIntent = devUI?.detectIntent(text);
+  if (devIntent) {
+    await devUI.executeIntent(devIntent, { speak: !!voiceUI?.isActive() });
+    return;
+  }
   runTask(text, currentMode());
 }
 
@@ -1935,6 +1967,7 @@ function renderSettings() {
   if ($('#dubCache')) $('#dubCache').checked = draft.dubCache !== false;
   if ($('#dubBackendUrl')) $('#dubBackendUrl').value = draft.dubBackendUrl || 'http://127.0.0.1:8787';
   if ($('#dubBackendToken')) $('#dubBackendToken').value = draft.dubBackendToken || '';
+  if ($('#githubToken')) $('#githubToken').value = draft.githubToken || '';
   renderProviderFields();
 }
 
@@ -1966,6 +1999,7 @@ function readProviderFields() {
   if ($('#dubCache')) draft.dubCache = $('#dubCache').checked;
   if ($('#dubBackendUrl')) draft.dubBackendUrl = $('#dubBackendUrl').value.trim() || 'http://127.0.0.1:8787';
   if ($('#dubBackendToken')) draft.dubBackendToken = $('#dubBackendToken').value.trim();
+  if ($('#githubToken')) draft.githubToken = $('#githubToken').value.trim();
 }
 
 async function testDubBackend() {
@@ -2004,6 +2038,7 @@ async function saveSettings() {
   await store.set('settings', settings);
   lastModelNotice = null;
   updateStatus();
+  devUI?.refreshContext();
   flash('#settingsSaved', 'Saved');
 }
 
