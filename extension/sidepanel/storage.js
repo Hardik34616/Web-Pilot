@@ -4,7 +4,10 @@ const DEFAULTS = {
   profile: {},           // { fullName, email, ..., custom: { key: value } }
   askKeys: ['phone', 'dob', 'address'], // profile fields that need approval before use
   // provider: 'groq' | 'openrouter' | 'gemini'; keys/models are stored per provider
-  settings: { provider: 'groq', keys: {}, models: {}, mode: 'review', realInput: true, vision: true, autoOtp: true, theme: 'system' },
+  settings: {
+    provider: 'groq', keys: {}, models: {}, mode: 'review', realInput: true, vision: true, autoOtp: true, theme: 'system',
+    elevenLabsKey: '', dubBackendUrl: 'http://127.0.0.1:8787', dubBackendToken: '', dubLang: 'hi', dubPreserveBg: true, autoDub: false, dubCache: true,
+  },
   workflows: [],         // [{ id, name, instruction, mode, created }]
   history: [],           // [{ time, url, title, instruction, mode, status, counts }]
 };

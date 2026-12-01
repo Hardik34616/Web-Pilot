@@ -390,9 +390,9 @@ svg { flex: none; }
 /* ---------- pill navigation tabs ---------- */
 .tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: 1fr .8fr .96fr 1.26fr 1.08fr;
   gap: 2px;
-  margin: 0 14px 6px;
+  margin: 0 12px 6px;
   padding: 4px;
   background: var(--tab-rail);
   border: 1px solid var(--line);
@@ -406,14 +406,14 @@ svg { flex: none; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
   border: 0;
   background: transparent;
   color: var(--text-2);
-  padding: 7px 4px;
+  padding: 7px 3px;
   border-radius: 999px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
   transition: color .18s var(--ease), background .2s var(--ease), box-shadow .2s var(--ease);
@@ -1322,6 +1322,87 @@ table.preview input { width: auto; }
 .badge.stopped, .badge.needs-help, .badge.blocked, .badge.step-limit { color: var(--warn); border-color: transparent; background: var(--warn-soft); }
 .badge.error { color: var(--danger); border-color: transparent; background: var(--danger-soft); }
 .empty { color: var(--text-3); font-size: 12px; text-align: center; padding: 16px 8px; }
+
+/* ---------- Dubbing Studio ---------- */
+.dub-video-box {
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--glass-2);
+  margin: 8px 0 10px;
+}
+.dub-video-title { font-size: 12.5px; font-weight: 600; line-height: 1.35; }
+.dub-video-meta { font-size: 11px; color: var(--text-2); margin-top: 3px; }
+.dub-stage {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: var(--r-md);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+.dub-player {
+  margin-top: 11px;
+  padding: 11px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: var(--glass-2);
+}
+.dub-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--tab-rail);
+  border: 1px solid var(--line);
+  margin-bottom: 10px;
+}
+.dub-seg button {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  padding: 6px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.dub-seg button.active {
+  background: linear-gradient(145deg, var(--accent-2), var(--accent));
+  color: #fff;
+}
+.dub-wave-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.dub-wave { display: flex; align-items: center; gap: 3px; height: 22px; }
+.dub-wave span {
+  width: 3px; height: 6px; border-radius: 99px; background: var(--accent); opacity: .75;
+}
+.dub-wave.playing span { animation: dubWave 1s ease-in-out infinite alternate; }
+.dub-wave.playing span:nth-child(2) { animation-delay: .12s; }
+.dub-wave.playing span:nth-child(3) { animation-delay: .24s; }
+.dub-wave.playing span:nth-child(4) { animation-delay: .36s; }
+.dub-wave.playing span:nth-child(5) { animation-delay: .18s; }
+.dub-wave.playing span:nth-child(6) { animation-delay: .30s; }
+.dub-wave.playing span:nth-child(7) { animation-delay: .08s; }
+.dub-wave.playing span:nth-child(8) { animation-delay: .22s; }
+@keyframes dubWave { from { height: 5px; } to { height: 19px; } }
+.dub-sync { font-size: 11px; color: var(--text-2); }
+.dub-vol { margin: 10px 0 0; }
+.dub-vol input[type="range"] { padding: 0; border: 0; background: transparent; accent-color: var(--accent); box-shadow: none; }
+.dub-err {
+  margin-top: 10px;
+  padding: 10px 11px;
+  border-radius: var(--r-md);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+}
+.dub-segments { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.dub-seg-row { display: flex; gap: 8px; font-size: 11.5px; color: var(--text-2); margin-top: 4px; }
+.dub-seg-row .t { font: 10px var(--mono); color: var(--accent-text); flex: none; padding-top: 2px; }
 
 /* ---------- small widths ---------- */
 @media (max-width: 360px) {

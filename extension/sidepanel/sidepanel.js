@@ -8,6 +8,7 @@ import { store } from './storage.js';
 import * as cdp from './input.js';
 import { icon } from './icons.js';
 import { detectOtpScreen, runEmailOtpFlow } from './otp.js';
+import { initDubbingUI } from './dub.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -15,7 +16,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let settings, profile, askKeys, workflows, history;
-let running = false, stopRequested = false, pendingApproval = null, lastModelNotice = null, typewriter = null;
+let running = false, stopRequested = false, pendingApproval = null, lastModelNotice = null, typewriter = null, dubUI = null;
 
 // ======================================================================
 // Init
@@ -69,6 +70,18 @@ async function init() {
   $('#provider').addEventListener('change', onProviderChange);
   $('#saveSettings').addEventListener('click', saveSettings);
   $('#testKey').addEventListener('click', testKey);
+  $('#testDubBackend')?.addEventListener('click', testDubBackend);
+  $('#clearDubCache')?.addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ cmd: 'dub:clearCache' }).catch(() => {});
+    const out = $('#dubBackendResult');
+    if (out) { out.style.color = 'var(--ok)'; out.textContent = 'Cleared cached dubs.'; }
+  });
+
+  // dubbing studio
+  dubUI = initDubbingUI({
+    getSettings: () => settings,
+    saveSettingsObj: async (s) => { settings = s; await store.set('settings', settings); renderSettings(); },
+  });
 
   // workflows / history
   $('#clearHistory').addEventListener('click', async () => { history = []; await store.set('history', history); renderHistory(); });
@@ -136,6 +149,7 @@ function activityFor(a, el) {
 function showTab(name) {
   $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
   $$('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (name === 'dub') dubUI?.refresh();
 }
 function currentMode() { return $('input[name="mode"]:checked')?.value || 'review'; }
 function setMode(m) { const r = $(`input[name="mode"][value="${m}"]`); if (r) r.checked = true; }
@@ -1885,6 +1899,12 @@ function renderSettings() {
   $('#vision').checked = draft.vision !== false;
   $('#autoOtp').checked = draft.autoOtp !== false;
   $('#theme').value = draft.theme || 'system';
+  if ($('#dubPrefLang')) $('#dubPrefLang').value = draft.dubLang || 'hi';
+  if ($('#dubPreserveBg')) $('#dubPreserveBg').checked = draft.dubPreserveBg !== false;
+  if ($('#autoDub')) $('#autoDub').checked = !!draft.autoDub;
+  if ($('#dubCache')) $('#dubCache').checked = draft.dubCache !== false;
+  if ($('#dubBackendUrl')) $('#dubBackendUrl').value = draft.dubBackendUrl || 'http://127.0.0.1:8787';
+  if ($('#dubBackendToken')) $('#dubBackendToken').value = draft.dubBackendToken || '';
   renderProviderFields();
 }
 
@@ -1910,6 +1930,35 @@ function readProviderFields() {
   draft.vision = $('#vision').checked;
   draft.autoOtp = $('#autoOtp').checked;
   draft.theme = $('#theme').value;
+  if ($('#dubPrefLang')) draft.dubLang = $('#dubPrefLang').value;
+  if ($('#dubPreserveBg')) draft.dubPreserveBg = $('#dubPreserveBg').checked;
+  if ($('#autoDub')) draft.autoDub = $('#autoDub').checked;
+  if ($('#dubCache')) draft.dubCache = $('#dubCache').checked;
+  if ($('#dubBackendUrl')) draft.dubBackendUrl = $('#dubBackendUrl').value.trim() || 'http://127.0.0.1:8787';
+  if ($('#dubBackendToken')) draft.dubBackendToken = $('#dubBackendToken').value.trim();
+}
+
+async function testDubBackend() {
+  readProviderFields();
+  await store.set('settings', structuredClone(draft));
+  settings = structuredClone(draft);
+  const out = $('#dubBackendResult');
+  out.style.color = '';
+  out.textContent = 'Checking dubbing backend…';
+  const r = await chrome.runtime.sendMessage({ cmd: 'dub:getHealth' }).catch((e) => ({ ok: false, error: e.message }));
+  if (!r?.ok) {
+    out.style.color = 'var(--danger)';
+    out.textContent = r?.error || 'Could not reach dubbing backend.';
+    return;
+  }
+  if (!r.data?.configured) {
+    out.style.color = 'var(--warn)';
+    out.textContent = 'Backend reachable, but ELEVENLABS_API_KEY is not set in server/.env.';
+    return;
+  }
+  const tier = r.data.subscription?.tier ? ` (${r.data.subscription.tier} tier)` : '';
+  out.style.color = 'var(--ok)';
+  out.textContent = `Connected to ElevenLabs dubbing backend${tier}.`;
 }
 
 function onProviderChange() {

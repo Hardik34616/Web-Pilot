@@ -65,10 +65,16 @@
   <!-- ================= PILL NAV ================= -->
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="agent" role="tab">
-      <svg class="tab-ic tab-ic-spark" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+      <svg class="tab-ic tab-ic-spark" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">
         <path d="M12 2.5c.8 4.9 4.6 8.7 9.5 9.5-4.9.8-8.7 4.6-9.5 9.5-.8-4.9-4.6-8.7-9.5-9.5 4.9-.8 8.7-4.6 9.5-9.5z" fill="currentColor" />
       </svg>
       <span>Agent</span>
+    </button>
+    <button class="tab" data-tab="dub" role="tab">
+      <svg class="tab-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+        <path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" />
+      </svg>
+      <span>Dub</span>
     </button>
     <button class="tab" data-tab="profile" role="tab">
       <svg class="tab-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -237,6 +243,83 @@
     </div>
   </section>
 
+  <!-- ================= DUBBING ================= -->
+  <section class="panel" id="tab-dub">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <div class="label">ElevenLabs Dubbing</div>
+          <h3>AI Video Dubbing</h3>
+        </div>
+        <span id="dubBackendBadge" class="badge">Checking…</span>
+      </div>
+
+      <div class="dub-video-box">
+        <div class="dub-video-title" id="dubVideoTitle">No YouTube video detected</div>
+        <div class="dub-video-meta" id="dubVideoMeta">Open a YouTube watch page or Shorts video, or upload an authorized audio/video file below.</div>
+      </div>
+
+      <label class="field">
+        <span>ElevenLabs API key <em>(stored on this device — no backend needed)</em></span>
+        <div class="row" style="margin-top:0;flex-wrap:nowrap">
+          <input id="dubApiKey" type="password" placeholder="sk_… (ElevenLabs API key)" autocomplete="off" />
+          <button id="dubSaveKey" class="small" type="button" style="flex:none">Save key</button>
+        </div>
+      </label>
+
+      <label class="field">
+        <span>Target language</span>
+        <select id="dubTargetLang"></select>
+      </label>
+
+      <div class="row">
+        <button id="dubStart" class="primary" disabled>Start Dubbing</button>
+        <button id="dubCancel" class="danger" hidden>Cancel</button>
+        <button id="dubRefresh" class="ghost">Refresh</button>
+      </div>
+
+      <div class="dub-stage" id="dubStageBox" hidden>
+        <span class="spin"></span>
+        <span id="dubStageText">Preparing video…</span>
+      </div>
+
+      <div class="dub-player" id="dubPlayerBox" hidden>
+        <div class="dub-seg">
+          <button id="dubModeDubbed" type="button">Dubbed Audio</button>
+          <button id="dubModeOriginal" type="button">Original Audio</button>
+        </div>
+        <div class="dub-wave-row">
+          <div class="dub-wave" id="dubWave">
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <span class="dub-sync" id="dubSyncStatus">Synced</span>
+        </div>
+        <label class="field dub-vol">
+          <span>Dubbed audio volume</span>
+          <input id="dubVolume" type="range" min="0" max="1" step="0.05" value="1" />
+        </label>
+        <div class="dub-segments" id="dubSegmentsBox" hidden>
+          <div class="label">Translated segments</div>
+          <div id="dubSegmentsList"></div>
+        </div>
+      </div>
+
+      <div class="dub-err" id="dubErrBox" hidden>
+        <div id="dubErrText"></div>
+        <div class="row">
+          <button id="dubRetry" class="small" type="button">Retry</button>
+          <button id="dubUploadFallback" class="small" type="button" hidden>Upload audio/video file</button>
+        </div>
+      </div>
+
+      <input id="dubFileInput" type="file" accept="audio/*,video/*" hidden />
+      <div class="row">
+        <button id="dubUploadBtn" class="ghost" type="button">Upload authorized audio/video file</button>
+      </div>
+      <p class="hint">Keys are stored securely on the backend server only. Cached dubs expire automatically.</p>
+    </div>
+  </section>
+
   <!-- ================= PROFILE ================= -->
   <section class="panel" id="tab-profile">
     <div class="card">
@@ -323,6 +406,44 @@
       </div>
       <p id="testResult" class="hint"></p>
       <p class="hint">If the chosen model is overloaded, WebPilot retries and then switches to another model from the same provider. With keys for more than one provider saved, it continues with the next provider automatically.</p>
+    </div>
+
+    <div class="card">
+      <div class="label">Video Dubbing</div>
+      <h3>ElevenLabs Audio &amp; Backend</h3>
+      <p class="hint">ElevenLabs API keys live only on your backend server (`server/index.mjs`) — never inside the extension.</p>
+      <label class="field"><span>Preferred dubbing language</span>
+        <select id="dubPrefLang">
+          <option value="hi">Hindi (हिन्दी)</option>
+          <option value="en">English</option>
+          <option value="ta">Tamil (தமிழ்)</option>
+          <option value="te">Telugu (తెలుగు)</option>
+          <option value="bn">Bengali (বাংলা)</option>
+          <option value="pa">Punjabi (ਪੰਜਾਬੀ)</option>
+          <option value="es">Spanish (Español)</option>
+          <option value="fr">French (Français)</option>
+          <option value="de">German (Deutsch)</option>
+          <option value="ja">Japanese (日本語)</option>
+          <option value="ar">Arabic (العربية)</option>
+        </select>
+      </label>
+      <label class="toggle"><input type="checkbox" id="dubPreserveBg" />
+        <span><b>Preserve original background audio</b>Keep music and ambient sounds beneath translated dialogue when supported.</span></label>
+      <label class="toggle"><input type="checkbox" id="autoDub" />
+        <span><b>Auto-dub YouTube videos</b>Automatically start dubbing in your preferred language when a supported YouTube video opens.</span></label>
+      <label class="toggle"><input type="checkbox" id="dubCache" />
+        <span><b>Reuse cached dubs</b>Temporarily reuse completed dubs for the same video and language.</span></label>
+      <label class="field"><span>Dubbing backend URL</span>
+        <input id="dubBackendUrl" type="text" placeholder="http://127.0.0.1:8787" />
+      </label>
+      <label class="field"><span>Backend access token <em>(optional)</em></span>
+        <input id="dubBackendToken" type="password" placeholder="Optional WEBPILOT_BACKEND_TOKEN" autocomplete="off" />
+      </label>
+      <div class="row">
+        <button id="testDubBackend" class="ghost" type="button">Test backend</button>
+        <button id="clearDubCache" class="ghost" type="button">Clear dub cache</button>
+      </div>
+      <p id="dubBackendResult" class="hint"></p>
     </div>
 
     <div class="card">

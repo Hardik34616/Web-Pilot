@@ -1,0 +1,13 @@
+{
+  "name": "webpilot-dubbing-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Secure local backend proxy for WebPilot AI ElevenLabs video dubbing.",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
