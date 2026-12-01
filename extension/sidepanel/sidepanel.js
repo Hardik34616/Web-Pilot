@@ -1341,9 +1341,14 @@ async function runTask(instruction, mode) {
   addMsg('user', instruction);
   const tab = await getActiveTab();
   const useAI = !!activeKey(settings);
-  if (!tab) return;
+  if (!tab) {
+    await voiceUI?.notifyTaskFinished('error', 'No active browser tab found.');
+    return;
+  }
   if (!scriptable(tab.url) && !useAI) {
-    addMsg('assistant', 'I can only work on regular web pages without an AI key. Open a website (or the demo form), or add a free Groq key in Settings so I can navigate on my own.');
+    const msg = 'I can only work on regular web pages without an AI key. Open a website (or the demo form), or add a free Groq key in Settings so I can navigate on my own.';
+    addMsg('assistant', msg);
+    await voiceUI?.notifyTaskFinished('blocked', msg);
     return;
   }
 
@@ -1364,7 +1369,8 @@ async function runTask(instruction, mode) {
   const prof = effectiveProfile(profile);
   const autoOtp = settings.autoOtp !== false;
   agentClipboard = '';
-  const ctx = { askKeys, goal: instruction, codeEditor: false, autoOtp, clipboard: '' };
+  const voiceContext = voiceUI?.isActive() ? voiceUI.getContextSummary?.() : '';
+  const ctx = { askKeys, goal: instruction, codeEditor: false, autoOtp, clipboard: '', ...(voiceContext ? { voiceContext } : {}) };
   const steps = [];           // what happened so far — fed back to the AI each step
   const missing = new Set();
   const counts = { done: 0, skipped: 0, failed: 0 };

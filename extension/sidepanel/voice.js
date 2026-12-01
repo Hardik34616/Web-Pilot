@@ -35,19 +35,40 @@ export function initVoiceAgent({
   let currentAudio = null;
   let currentAudioUrl = null;
   let rafId = null;
+  let vadTimerId = null;
   let cachedVoiceId = DEFAULT_VOICE_ID;
 
-  // VAD state (dual-threshold hysteresis + slow-decay envelope so full multi-clause sentences aren't clipped)
-  let ambientRms = 0.006;
+  // Real-time live transcript state (ElevenLabs Realtime Scribe v2 + SpeechRecognition fallback)
+  let rtWs = null;
+  let rtProc = null;
+  let rtZeroGain = null;
+  let rtSource = null;
+  let speechRec = null;
+  let livePartialText = '';
+  let liveCommittedText = '';
+
+  // Adaptive hands-free VAD (relative noise floor + utterance peak, runs on 50ms timer so focus changes never pause it)
+  let noiseFloor = 0.006;
+  let speechPeakRms = 0;
   let speechEnvelope = 0;
   let speechOnFrames = 0;
   let speechDetected = false;
   let speechStartAt = 0;
   let lastLoudAt = 0;
   let listenStartedAt = 0;
+  let echoGuardUntil = 0;
   let smoothedAmp = 0;
-  const SILENCE_COMMIT_MS = 2400;
+  const voiceHistory = []; // Rolling conversational context across voice turns
+  const SILENCE_BASE_MS = 1150;
+  const SILENCE_LONG_MS = 1450;
   const MAX_UTTERANCE_MS = 45000;
+
+  const pushTurn = (role, text) => {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    voiceHistory.push({ role, text: clean.slice(0, 260) });
+    while (voiceHistory.length > 10) voiceHistory.shift();
+  };
 
   const getKey = () => String(getSettings().elevenLabsKey || '').trim();
 
@@ -173,6 +194,7 @@ export function initVoiceAgent({
   async function speakText(text) {
     const clean = String(text || '').replace(/\s+/g, ' ').trim();
     if (!clean || !active) return;
+    pushTurn('assistant', clean);
     const key = getKey();
     if (!key) return;
 
@@ -223,22 +245,197 @@ export function initVoiceAgent({
       }
 
       await new Promise((resolve) => {
-        audio.onended = resolve;
-        audio.onerror = resolve;
-        audio.play().catch(resolve);
+        const safety = setTimeout(resolve, Math.max(12000, clean.length * 140));
+        const done = () => { clearTimeout(safety); resolve(); };
+        audio.onended = done;
+        audio.onerror = done;
+        audio.play().catch(done);
       });
     } catch {
       // Non-fatal: voice response failed, still keep Voice Mode alive
     } finally {
       cleanupTts();
-      if (active && !paused && !muted && !isRunning()) {
-        beginUtteranceRecording();
+      echoGuardUntil = performance.now() + 220;
+      if (active && phase === 'speaking') {
+        setStatus(paused ? 'paused' : muted ? 'muted' : 'listening', paused ? 'Paused' : muted ? 'Muted' : 'Listening…');
       }
+      if (active && !paused && !muted && !isRunning()) {
+        setTimeout(() => {
+          if (active && !paused && !muted && !isRunning()) {
+            beginUtteranceRecording();
+          }
+        }, 220);
+      }
+    }
+  }
+
+  function showLiveTranscript(text, isInterim = false) {
+    const heardEl = $('#voiceHeard');
+    if (!heardEl) return;
+    const clean = String(text || '').trim();
+    if (!clean) {
+      if (phase === 'listening') heardEl.hidden = true;
+      return;
+    }
+    heardEl.textContent = isInterim ? `“${clean}…”` : `“${clean}”`;
+    heardEl.classList.toggle('is-live', isInterim);
+    heardEl.hidden = false;
+  }
+
+  function stopLiveCaptions() {
+    if (rtProc) {
+      try { rtProc.disconnect(); } catch {}
+      rtProc = null;
+    }
+    if (rtSource) {
+      try { rtSource.disconnect(); } catch {}
+      rtSource = null;
+    }
+    if (rtZeroGain) {
+      try { rtZeroGain.disconnect(); } catch {}
+      rtZeroGain = null;
+    }
+    if (rtWs) {
+      try { rtWs.close(); } catch {}
+      rtWs = null;
+    }
+    if (speechRec) {
+      try { speechRec.onresult = null; speechRec.onerror = null; speechRec.stop(); } catch {}
+      speechRec = null;
+    }
+  }
+
+  function startSpeechRecFallback() {
+    if (speechRec || !active || muted || paused) return;
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return;
+    try {
+      const rec = new SR();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = navigator.language || 'en-US';
+      rec.onresult = (ev) => {
+        if (!active || muted || paused || (phase !== 'listening' && phase !== 'speech')) return;
+        let fin = '';
+        let interim = '';
+        for (let i = 0; i < ev.results.length; i++) {
+          const r = ev.results[i];
+          if (r.isFinal) fin += r[0].transcript + ' ';
+          else interim += r[0].transcript;
+        }
+        const combined = (fin + interim).replace(/\s+/g, ' ').trim();
+        if (combined) {
+          livePartialText = combined;
+          showLiveTranscript(combined, true);
+        }
+      };
+      rec.onerror = () => {};
+      rec.start();
+      speechRec = rec;
+    } catch {}
+  }
+
+  async function startLiveCaptions() {
+    stopLiveCaptions();
+    livePartialText = '';
+    liveCommittedText = '';
+    if (!active || muted || paused || !micStream) return;
+    const key = getKey();
+    if (!key) return;
+
+    try {
+      const tokRes = await fetch(`${ELEVEN_BASE}/single-use-token/realtime_scribe`, {
+        method: 'POST',
+        headers: { 'xi-api-key': key },
+      });
+      if (!tokRes.ok) throw new Error(`Token ${tokRes.status}`);
+      const tokData = await tokRes.json();
+      const token = tokData?.token;
+      if (!token || !active || muted || paused) throw new Error('No token');
+
+      const wsUrl = `wss://api.elevenlabs.io/v1/speech-to-text/realtime?token=${encodeURIComponent(token)}&model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=manual`;
+      const socket = new WebSocket(wsUrl);
+      rtWs = socket;
+
+      socket.onmessage = (ev) => {
+        if (rtWs !== socket || !active) return;
+        let m;
+        try { m = JSON.parse(ev.data); } catch { return; }
+        const type = m.message_type || m.type;
+        if (type === 'partial_transcript') {
+          const txt = String(m.text || '').trim();
+          const full = [liveCommittedText, txt].filter(Boolean).join(' ').trim();
+          if (full) {
+            livePartialText = full;
+            showLiveTranscript(full, true);
+          }
+        } else if (type === 'committed_transcript') {
+          const txt = String(m.text || '').trim();
+          if (txt) {
+            liveCommittedText = [liveCommittedText, txt].filter(Boolean).join(' ').trim();
+            livePartialText = liveCommittedText;
+            showLiveTranscript(liveCommittedText, true);
+          }
+        }
+      };
+
+      socket.onerror = () => {
+        if (rtWs === socket) {
+          stopLiveCaptions();
+          startSpeechRecFallback();
+        }
+      };
+
+      socket.onopen = () => {
+        if (rtWs !== socket || !active || !micStream) return;
+        try {
+          const ctx = ensureAudioCtx();
+          rtSource = ctx.createMediaStreamSource(micStream);
+          rtProc = ctx.createScriptProcessor(2048, 1, 1);
+          rtZeroGain = ctx.createGain();
+          rtZeroGain.gain.value = 0;
+
+          rtProc.onaudioprocess = (ev) => {
+            if (!rtWs || rtWs.readyState !== WebSocket.OPEN || !active || muted || paused) return;
+            if (phase !== 'listening' && phase !== 'speech') return;
+            const input = ev.inputBuffer.getChannelData(0);
+            const ratio = ctx.sampleRate / 16000;
+            const outLen = Math.floor(input.length / ratio);
+            const pcm = new Int16Array(outLen);
+            for (let i = 0; i < outLen; i++) {
+              const idx = Math.floor(i * ratio);
+              const v = Math.max(-1, Math.min(1, input[idx] || 0));
+              pcm[i] = v < 0 ? v * 32768 : v * 32767;
+            }
+            const u8 = new Uint8Array(pcm.buffer);
+            let bin = '';
+            for (let i = 0; i < u8.length; i += 4096) {
+              bin += String.fromCharCode(...u8.subarray(i, Math.min(i + 4096, u8.length)));
+            }
+            rtWs.send(JSON.stringify({
+              message_type: 'input_audio_chunk',
+              audio_base_64: btoa(bin),
+              commit: false,
+              sample_rate: 16000,
+            }));
+          };
+
+          rtSource.connect(rtProc);
+          rtProc.connect(rtZeroGain);
+          rtZeroGain.connect(ctx.destination);
+        } catch {
+          stopLiveCaptions();
+          startSpeechRecFallback();
+        }
+      };
+    } catch {
+      startSpeechRecFallback();
     }
   }
 
   function pauseRecordingForTts() {
     utteranceAborted = true;
+    stopLiveCaptions();
     try {
       if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
     } catch {}
@@ -255,6 +452,7 @@ export function initVoiceAgent({
     chunks = [];
     utteranceAborted = false;
     speechDetected = false;
+    speechPeakRms = 0;
     speechEnvelope = 0;
     speechOnFrames = 0;
     speechStartAt = 0;
@@ -275,13 +473,18 @@ export function initVoiceAgent({
     mediaRecorder.onstop = async () => {
       const aborted = utteranceAborted;
       const hadSpeech = speechDetected;
+      const spokenMs = hadSpeech ? Math.max(0, lastLoudAt - speechStartAt) : 0;
       const recorded = chunks;
       chunks = [];
       mediaRecorder = null;
+      stopLiveCaptions();
       if (aborted || !active || !recorded.length) return;
-      if (!hadSpeech && performance.now() - listenStartedAt < 400) return;
+      if (!hadSpeech || spokenMs < 350) {
+        if (active && !muted && !paused && !isRunning()) beginUtteranceRecording();
+        return;
+      }
       const blob = new Blob(recorded, { type: mimeType || 'audio/webm' });
-      if (blob.size < 1200) {
+      if (blob.size < 1800) {
         if (active && !muted && !paused && !isRunning()) beginUtteranceRecording();
         return;
       }
@@ -290,6 +493,7 @@ export function initVoiceAgent({
 
     mediaRecorder.start(200);
     if (!isRunning()) setStatus('listening', 'Listening…');
+    startLiveCaptions();
   }
 
   function commitCurrentUtterance() {
@@ -307,22 +511,26 @@ export function initVoiceAgent({
   }
 
   async function handleRecordedUtterance(blob) {
-    setStatus('transcribing', 'Transcribing voice…');
+    setStatus('transcribing', 'Processing…');
     try {
       const text = await transcribeBlob(blob);
       if (!active) return;
-      if (!text || /^(\[.*\]|\(.*\)|\.+)$/.test(text)) {
+      if (!text || /^(\[.*\]|\(.*\)|\.+|\s*)$/.test(text)) {
         setStatus('listening', 'Listening…', '');
         if (!paused && !muted && !isRunning()) beginUtteranceRecording();
         return;
       }
-      setStatus(isRunning() ? 'working' : 'listening', isRunning() ? 'Executing command…' : 'Heard command', `“${text}”`);
+      pushTurn('user', text);
+      setStatus('working', 'Executing…', `“${text}”`);
       await routeVoiceCommand(text);
+      if (active && !paused && !muted && !isRunning() && phase !== 'speaking') {
+        beginUtteranceRecording();
+      }
     } catch (e) {
       setStatus('error', 'Voice error', e.message || String(e));
       setTimeout(() => {
         if (active && !paused && !muted && !isRunning()) beginUtteranceRecording();
-      }, 2200);
+      }, 1800);
     }
   }
 
@@ -417,7 +625,7 @@ export function initVoiceAgent({
       return;
     }
 
-    setStatus('working', 'Running task…', `“${rawText}”`);
+    setStatus('working', 'Executing…', `“${rawText}”`);
     await onRunGoal?.(rawText);
     // notifyTaskFinished() handles speaking completion + resuming listening
   }
@@ -449,8 +657,79 @@ export function initVoiceAgent({
     }
   }
 
+  function readMicRms() {
+    if (!micAnalyser || !timeBuf) return 0;
+    if (timeBuf.length !== micAnalyser.fftSize) timeBuf = new Uint8Array(micAnalyser.fftSize);
+    micAnalyser.getByteTimeDomainData(timeBuf);
+    let sum = 0;
+    for (let i = 0; i < timeBuf.length; i++) {
+      const v = (timeBuf[i] - 128) / 128;
+      sum += v * v;
+    }
+    return Math.sqrt(sum / timeBuf.length);
+  }
+
+  function runVadTick() {
+    if (!active || muted || paused || !micAnalyser) return;
+    if (phase !== 'listening' && phase !== 'speech') return;
+    if (!mediaRecorder || mediaRecorder.state !== 'recording') return;
+
+    const now = performance.now();
+    if (now < echoGuardUntil) {
+      speechOnFrames = 0;
+      return;
+    }
+
+    const rms = readMicRms();
+    const alpha = rms > speechEnvelope ? 0.65 : 0.25;
+    speechEnvelope += (rms - speechEnvelope) * alpha;
+
+    // Warm up and track background noise floor ONLY while not actively speaking
+    if (!speechDetected) {
+      if (now - listenStartedAt < 250) {
+        noiseFloor = Math.min(0.08, Math.max(0.002, noiseFloor * 0.7 + rms * 0.3));
+      } else if (rms < noiseFloor * 1.8) {
+        noiseFloor = Math.min(0.08, Math.max(0.002, noiseFloor * 0.92 + rms * 0.08));
+      }
+    }
+
+    const startThresh = Math.max(noiseFloor * 2.1, noiseFloor + 0.011);
+    if (!speechDetected) {
+      if (rms > startThresh) {
+        speechOnFrames++;
+        if (speechOnFrames >= 2) {
+          speechDetected = true;
+          speechStartAt = now;
+          lastLoudAt = now;
+          speechPeakRms = rms;
+          setStatus('speech', 'Hearing you…');
+        }
+      } else {
+        speechOnFrames = Math.max(0, speechOnFrames - 1);
+      }
+      return;
+    }
+
+    speechPeakRms = Math.max(rms, speechPeakRms * 0.99);
+    const sustainThresh = Math.max(noiseFloor * 1.45, noiseFloor + 0.005, speechPeakRms * 0.22);
+
+    if (rms > sustainThresh || speechEnvelope > sustainThresh) {
+      lastLoudAt = now;
+    } else {
+      const spokenFor = lastLoudAt - speechStartAt;
+      const silentFor = now - lastLoudAt;
+      const pauseLimit = spokenFor > 3200 ? SILENCE_LONG_MS : SILENCE_BASE_MS;
+      if ((spokenFor >= 320 && silentFor >= pauseLimit) || (now - speechStartAt >= MAX_UTTERANCE_MS)) {
+        try { mediaRecorder.stop(); } catch {}
+      }
+    }
+  }
+
   function startRenderLoop() {
     if (rafId) cancelAnimationFrame(rafId);
+    if (vadTimerId) clearInterval(vadTimerId);
+    vadTimerId = setInterval(runVadTick, 50);
+
     const waveCanvas = $('#voiceWave');
     const pillCanvas = $('#voicePillWave');
     let t = 0;
@@ -476,50 +755,6 @@ export function initVoiceAgent({
         }
         const rms = Math.sqrt(sum / timeBuf.length);
         instantAmp = Math.min(1, rms * 5.2);
-
-        // Dual-threshold hysteresis VAD during live mic listening so natural mid-sentence pauses aren't clipped
-        if (phase === 'listening' || phase === 'speech') {
-          const now = performance.now();
-          // Smooth envelope: fast attack on syllables, slow decay across brief word gaps
-          const alpha = rms > speechEnvelope ? 0.55 : 0.12;
-          speechEnvelope += (rms - speechEnvelope) * alpha;
-
-          // Calibrate background noise ONLY when genuinely quiet (never let speech inflate threshold)
-          if (!speechDetected && rms < 0.018) {
-            ambientRms = Math.min(0.015, Math.max(0.003, ambientRms * 0.94 + rms * 0.06));
-          }
-
-          const startThresh = Math.max(0.013, ambientRms * 2.2);
-          const sustainThresh = Math.max(0.0065, ambientRms * 1.35);
-
-          if (!speechDetected) {
-            if (rms > startThresh) {
-              speechOnFrames++;
-              if (speechOnFrames >= 3) {
-                speechDetected = true;
-                speechStartAt = now;
-                lastLoudAt = now;
-                setStatus('speech', 'Hearing you…');
-                const pillText = $('#voiceComposerText');
-                if (pillText) pillText.textContent = 'Listening… (tap ■ to send)';
-              }
-            } else {
-              speechOnFrames = Math.max(0, speechOnFrames - 1);
-            }
-          } else {
-            if (rms > sustainThresh || speechEnvelope > sustainThresh) {
-              lastLoudAt = now;
-            } else {
-              const spokenFor = lastLoudAt - speechStartAt;
-              const silentFor = now - lastLoudAt;
-              if ((spokenFor >= 400 && silentFor >= SILENCE_COMMIT_MS) || (now - speechStartAt >= MAX_UTTERANCE_MS)) {
-                if (mediaRecorder && mediaRecorder.state === 'recording') {
-                  mediaRecorder.stop();
-                }
-              }
-            }
-          }
-        }
       } else if (phase === 'transcribing' || phase === 'working') {
         instantAmp = 0.22 + 0.1 * Math.sin(t * 2.2);
       } else if (phase === 'listening') {
@@ -657,6 +892,8 @@ export function initVoiceAgent({
     muted = false;
     document.body.classList.remove('voice-mode');
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    if (vadTimerId) { clearInterval(vadTimerId); vadTimerId = null; }
+    stopLiveCaptions();
     stopMic();
     cleanupTts();
     setStatus('idle', 'Ready', '');
@@ -760,6 +997,8 @@ export function initVoiceAgent({
     },
     notifyTaskFinished,
     notifyNeedsUser,
+    getContextSummary: () => voiceHistory.map((h) => `${h.role}: ${h.text}`).join('\n'),
+    setPaused: (on) => togglePause(!!on),
     speak: (text) => (!muted && !paused && active ? speakText(text) : Promise.resolve()),
   };
 }
