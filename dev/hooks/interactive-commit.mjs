@@ -2,7 +2,6 @@
 // Interactive wHACKiest Pre-Commit / Prepare-Commit-Msg Hook Handler
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { WHACKIEST_CATEGORIES, classifyStagedDiff, tryGit } from '../webpilot-dev.mjs';
 
@@ -25,18 +24,39 @@ function loadEnvIfPresent(envFile) {
   } catch {}
 }
 
-function openTtyStreams() {
+function openTtyFd() {
+  if (process.env.CI === 'true' || process.env.WEBPILOT_NON_INTERACTIVE === '1') return null;
   const ttyPath = process.platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty';
   try {
-    const fd = fs.openSync(ttyPath, 'r');
-    return { input: fs.createReadStream(null, { fd }), close: () => { try { fs.closeSync(fd); } catch {} } };
+    return fs.openSync(ttyPath, 'r');
   } catch {
     return null;
   }
 }
 
-async function promptLine(rl, question) {
-  return new Promise((resolve) => rl.question(question, (ans) => resolve(ans.trim())));
+function readTtyLine(fd, question) {
+  process.stderr.write(question);
+  const bytes = [];
+  const buf = Buffer.alloc(1);
+  while (true) {
+    let n = 0;
+    try {
+      n = fs.readSync(fd, buf, 0, 1, null);
+    } catch {
+      break;
+    }
+    if (n === 0) break;
+    const ch = buf[0];
+    if (ch === 3) { // Ctrl+C
+      const err = new Error('Interrupted');
+      err.code = 'SIGINT';
+      throw err;
+    }
+    if (ch === 10) break; // \n
+    if (ch === 13) continue; // ignore \r in \r\n
+    bytes.push(ch);
+  }
+  return Buffer.from(bytes).toString('utf8').trim();
 }
 
 async function main() {
@@ -93,25 +113,25 @@ async function main() {
   }
 
   let finalMsg = res.message;
-  const tty = openTtyStreams();
-  if (tty) {
-    const rl = readline.createInterface({ input: tty.input, output: process.stderr });
+  const ttyFd = openTtyFd();
+  if (ttyFd !== null) {
     try {
       while (true) {
-        const ans = (await promptLine(rl, '\n  [A]pprove / [E]dit / [C]ategory / [R]eject? (A): ')).toLowerCase();
+        const ans = readTtyLine(ttyFd, '\n  [A]pprove / [E]dit / [C]ategory / [R]eject? (A): ').toLowerCase();
         if (!ans || ans === 'a' || ans === 'approve' || ans === 'y') break;
         if (ans === 'r' || ans === 'reject' || ans === 'n') {
           console.error('[WebPilot] Commit aborted by developer.');
+          try { fs.closeSync(ttyFd); } catch {}
           process.exit(1);
         }
         if (ans === 'e' || ans === 'edit') {
-          const custom = await promptLine(rl, `  Enter commit message (<prefix>: <description>) [${finalMsg}]: `);
+          const custom = readTtyLine(ttyFd, `  Enter commit message (<prefix>: <description>) [${finalMsg}]: `);
           if (custom) finalMsg = custom;
           break;
         }
         if (ans === 'c' || ans === 'category') {
           WHACKIEST_CATEGORIES.forEach((c, idx) => console.error(`    ${idx + 1}. ${c.prefix.padEnd(11)} — ${c.purpose}`));
-          const pick = await promptLine(rl, '  Pick prefix number (1-9): ');
+          const pick = readTtyLine(ttyFd, '  Pick prefix number (1-9): ');
           const chosen = WHACKIEST_CATEGORIES[Number(pick) - 1];
           if (chosen) {
             const desc = finalMsg.replace(/^[^:]+:\s*/, '');
@@ -120,21 +140,20 @@ async function main() {
           }
         }
       }
+    } catch (e) {
+      if (e?.code === 'SIGINT') {
+        console.error('\n[WebPilot] Commit aborted by developer.');
+        try { fs.closeSync(ttyFd); } catch {}
+        process.exit(130);
+      }
+      throw e;
     } finally {
-      rl.close();
-      tty.close();
+      try { fs.closeSync(ttyFd); } catch {}
     }
   }
 
-  const body = [
-    finalMsg,
-    '',
-    `# WebPilot wHACKiest classification (${res.aiProvider || 'heuristic'}): ${res.prefix}`,
-    ...(res.secondaryCategories?.length ? [`# Mixed categories: ${res.secondaryCategories.join(', ')}`] : []),
-    `# Reasoning: ${res.reasoning}`,
-  ].join('\n');
-
-  fs.writeFileSync(pendingFile, body + '\n', 'utf8');
+  fs.writeFileSync(pendingFile, finalMsg.trim() + '\n', 'utf8');
+  process.exit(0);
 }
 
 main().catch((e) => {
