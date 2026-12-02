@@ -1,6 +1,8 @@
 // WebPilot AI — Side panel Dubbing Studio controller.
 // Syncs with background.js and falls back directly to the backend if the service worker is sleeping/reloading.
 
+import { recordTelemetry } from './telemetry.js';
+
 const DEFAULT_LANGS = [
   { code: 'hi', name: 'Hindi', nativeName: 'हिन्दी', supported: true },
   { code: 'en', name: 'English', nativeName: 'English', supported: true },
@@ -257,7 +259,9 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
       });
     }
 
+    const jobT0 = performance.now();
     const onReady = async (st) => {
+      recordTelemetry({ kind: 'task', feature: 'dub', action: 'dub.job', provider: 'elevenlabs', status: 'ok', latencyMs: performance.now() - jobT0, host: 'youtube.com', meta: { language: payload.targetLang } });
       dubState = {
         status: 'ready',
         stage: 'Preparing synchronized playback…',
@@ -296,6 +300,7 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
           render();
         }
       } catch (e) {
+        recordTelemetry({ kind: 'task', feature: 'dub', action: 'dub.job', provider: 'elevenlabs', status: 'error', latencyMs: performance.now() - jobT0, host: 'youtube.com', error: e.message, meta: { language: payload.targetLang } });
         dubState = { ...dubState, status: 'error', stage: '', error: e.message, canUploadFallback: !!e.canUploadFallback };
         render();
       }
@@ -329,6 +334,7 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
     const lang = mode === 'source' ? 'source' : (dubState.targetLang || langSel?.value || 'hi');
     trLoading = true;
     render();
+    const trT0 = performance.now();
     try {
       const res = await bgCall(
         { cmd: 'dub:getTranscript', tabId: activeTabId, dubbingId: dubState.dubbingId, lang, saveToState: true },
@@ -337,6 +343,7 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
       const segs = Array.isArray(res?.data?.segments) ? res.data.segments : [];
       if (mode === 'source') dubState = { ...dubState, sourceSegments: segs };
       else dubState = { ...dubState, segments: segs };
+      recordTelemetry({ kind: 'request', feature: 'dub', action: 'dub.transcript', provider: 'elevenlabs', status: res?.ok === false ? 'error' : 'ok', latencyMs: performance.now() - trT0, error: res?.error, meta: { language: lang } });
     } finally {
       trLoading = false;
       render();
@@ -500,9 +507,15 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
       payload.fileName = fileObj.name;
       payload.fileType = fileObj.type || 'audio/mpeg';
     }
+    const dubT0 = performance.now();
     const r = await bgCall(payload, () => directStartAndPoll({ ...payload, fileObj }));
-    if (r?.ok && r.data) dubState = r.data;
-    else if (r && !r.ok) dubState = { ...(dubState || {}), status: 'error', error: r.error, canUploadFallback: !!r.canUploadFallback };
+    if (r?.ok && r.data) {
+      dubState = r.data;
+      recordTelemetry({ kind: 'request', feature: 'dub', action: 'dub.start', provider: 'elevenlabs', status: 'ok', latencyMs: performance.now() - dubT0, host: 'youtube.com', meta: { language: targetLang } });
+    } else if (r && !r.ok) {
+      dubState = { ...(dubState || {}), status: 'error', error: r.error, canUploadFallback: !!r.canUploadFallback };
+      recordTelemetry({ kind: 'request', feature: 'dub', action: 'dub.start', provider: 'elevenlabs', status: 'error', latencyMs: performance.now() - dubT0, host: 'youtube.com', error: r.error, meta: { language: targetLang } });
+    }
     render();
   }
 
@@ -626,7 +639,20 @@ export function initDubbingUI({ getSettings, saveSettingsObj }) {
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.cmd === 'dub:state' && (!activeTabId || msg.tabId === activeTabId)) {
+      const prevStatus = dubState?.status;
       dubState = msg.state;
+      if (prevStatus === 'processing' && (dubState?.status === 'ready' || dubState?.status === 'error')) {
+        recordTelemetry({
+          kind: 'task',
+          feature: 'dub',
+          action: 'dub.job',
+          provider: 'elevenlabs',
+          status: dubState.status === 'ready' ? 'ok' : 'error',
+          host: 'youtube.com',
+          error: dubState.status === 'error' ? dubState.error : '',
+          meta: { language: dubState.targetLang || 'hi' },
+        });
+      }
       render();
     }
   });

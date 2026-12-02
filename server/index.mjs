@@ -17,9 +17,11 @@ import {
   tryGit,
 } from '../dev/webpilot-dev.mjs';
 import { installHooksIntoRepo } from '../dev/install-hooks.mjs';
+import { createInsightsStore } from './insights-store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..');
+const INSIGHTS_DIR = path.resolve(__dirname, '../extension/sidepanel');
 const ENV_PATH = path.join(__dirname, '.env');
 loadDotEnv(ENV_PATH);
 
@@ -586,8 +588,24 @@ function readGitDiffState(repoRoot) {
   };
 }
 
-export function createServer() {
-  return http.createServer(async (req, res) => {
+const INSIGHTS_STATIC_ASSETS = {
+  '/insights/': { file: 'insights.html', type: 'text/html; charset=utf-8' },
+  '/insights/index.html': { file: 'insights.html', type: 'text/html; charset=utf-8' },
+  '/insights/insights.html': { file: 'insights.html', type: 'text/html; charset=utf-8' },
+  '/insights/insights.css': { file: 'insights.css', type: 'text/css; charset=utf-8' },
+  '/insights/insights.js': { file: 'insights.js', type: 'application/javascript; charset=utf-8' },
+  '/insights/insights-core.js': { file: 'insights-core.js', type: 'application/javascript; charset=utf-8' },
+  '/insights/telemetry.js': { file: 'telemetry.js', type: 'application/javascript; charset=utf-8' },
+  '/insights/theme-init.js': { file: 'theme-init.js', type: 'application/javascript; charset=utf-8' },
+  '/insights/assets/logo.png': { file: 'assets/logo.png', type: 'image/png' },
+};
+
+export function createServer(opts = {}) {
+  const insights = createInsightsStore({ persistPath: opts.insightsPersistPath });
+  const getServerHealth = () => ({ elevenLabsConfigured: !!getApiKey(), authRequired: !!BACKEND_TOKEN });
+  insights.setHealthProvider(getServerHealth);
+
+  const srv = http.createServer(async (req, res) => {
     const origin = req.headers.origin || '';
     const ip = req.socket?.remoteAddress || '127.0.0.1';
     if (req.method === 'OPTIONS') {
@@ -598,8 +616,90 @@ export function createServer() {
 
     const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
     const pathname = url.pathname;
+    const isInsightsRoute = pathname === '/insights' || pathname === '/favicon.ico' || pathname.startsWith('/insights/') || pathname.startsWith('/api/insights');
+    const reqStart = performance.now();
+    let reqError = '';
+    let reqProvider = pathname.startsWith('/api/dubbing') ? 'elevenlabs' : 'backend';
+    let reqFeature = pathname.startsWith('/api/dubbing') ? 'dub' : pathname.startsWith('/api/dev') ? 'dev' : 'backend';
+    let reqModel = '';
+    if (!isInsightsRoute) {
+      res.on('finish', () => {
+        try {
+          insights.record({
+            kind: 'request',
+            feature: reqFeature,
+            action: `http.${req.method.toLowerCase()} ${pathname.replace(/^\/api\//, '').slice(0, 42)}`,
+            provider: reqProvider,
+            model: reqModel,
+            status: res.statusCode >= 400 ? 'error' : 'ok',
+            statusCode: res.statusCode,
+            latencyMs: performance.now() - reqStart,
+            error: res.statusCode >= 400 ? (reqError || `HTTP ${res.statusCode}`) : '',
+            meta: { route: pathname.slice(0, 48), method: req.method, surface: 'server' },
+          });
+        } catch {}
+      });
+    }
 
     try {
+      // ---------- WebPilot: Insights Dashboard & Observability API ----------
+      if (req.method === 'GET' && pathname === '/favicon.ico') {
+        const iconPath = path.join(INSIGHTS_DIR, 'assets/logo.png');
+        if (fs.existsSync(iconPath)) {
+          res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' });
+          fs.createReadStream(iconPath).pipe(res);
+          return;
+        }
+      }
+      if (req.method === 'GET' && pathname === '/insights') {
+        res.writeHead(302, { Location: '/insights/', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (req.method === 'GET' && INSIGHTS_STATIC_ASSETS[pathname]) {
+        const asset = INSIGHTS_STATIC_ASSETS[pathname];
+        const fullPath = path.join(INSIGHTS_DIR, asset.file);
+        if (!fs.existsSync(fullPath)) return sendJson(res, 404, { error: 'Dashboard asset not found' }, origin);
+        res.writeHead(200, { 'Content-Type': asset.type, 'Cache-Control': 'no-store' });
+        fs.createReadStream(fullPath).pipe(res);
+        return;
+      }
+      if (req.method === 'GET' && pathname === '/api/insights/summary') {
+        if (BACKEND_TOKEN && !isAuthorized(req) && url.searchParams.get('token') !== BACKEND_TOKEN) {
+          return sendJson(res, 401, { error: 'Unauthorized', code: 'UNAUTHORIZED' }, origin);
+        }
+        const winParam = url.searchParams.get('window');
+        const windowMs = winParam === '0' ? 0 : Math.max(60_000, Number(winParam || 15 * 60_000) || 15 * 60_000);
+        return sendJson(res, 200, insights.getSummary(windowMs, getServerHealth()), origin);
+      }
+      if (req.method === 'GET' && pathname === '/api/insights/stream') {
+        if (BACKEND_TOKEN && !isAuthorized(req) && url.searchParams.get('token') !== BACKEND_TOKEN) {
+          return sendJson(res, 401, { error: 'Unauthorized', code: 'UNAUTHORIZED' }, origin);
+        }
+        const winParam = url.searchParams.get('window');
+        const windowMs = winParam === '0' ? 0 : Math.max(60_000, Number(winParam || 15 * 60_000) || 15 * 60_000);
+        insights.addSseClient(req, res, { windowMs, healthProvider: getServerHealth });
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/insights/ingest') {
+        if (!isAuthorized(req)) return sendJson(res, 401, { error: 'Unauthorized', code: 'UNAUTHORIZED' }, origin);
+        const body = await readJsonBody(req, 512 * 1024);
+        const list = Array.isArray(body?.events) ? body.events : [body];
+        const accepted = insights.recordBatch(list);
+        return sendJson(res, 200, { ok: true, accepted }, origin);
+      }
+      if (req.method === 'POST' && pathname === '/api/insights/heartbeat') {
+        if (!isAuthorized(req)) return sendJson(res, 401, { error: 'Unauthorized', code: 'UNAUTHORIZED' }, origin);
+        const body = await readJsonBody(req, 16 * 1024);
+        insights.recordHeartbeat(body || {});
+        return sendJson(res, 200, { ok: true }, origin);
+      }
+      if (req.method === 'POST' && pathname === '/api/insights/clear') {
+        if (!isAuthorized(req)) return sendJson(res, 401, { error: 'Unauthorized', code: 'UNAUTHORIZED' }, origin);
+        insights.clear();
+        return sendJson(res, 200, { ok: true }, origin);
+      }
+
       if (req.method === 'GET' && pathname === '/api/health') {
         return await handleHealth(req, res, origin);
       }
@@ -681,6 +781,11 @@ export function createServer() {
           }, origin);
         }
         const result = await classifyStagedDiff(payload, body.aiConfig || {});
+        if (result?.aiProvider && result.aiProvider !== 'heuristic') {
+          const [prov, mod] = String(result.aiProvider).split('·').map((s) => s.trim());
+          if (prov) reqProvider = prov.toLowerCase();
+          if (mod) reqModel = mod;
+        }
         return sendJson(res, 200, { ok: true, ...result, files: payload.files, stat: payload.stat }, origin);
       }
       if (req.method === 'POST' && pathname === '/api/dev/stage-all') {
@@ -720,6 +825,11 @@ export function createServer() {
         const result = body.mode === 'freshness'
           ? await checkDocumentationFreshness(ctx, body.aiConfig || {})
           : await generatePersonalizedReadme(ctx, body.aiConfig || {}, { problemStatement: body.problemStatement || '', preserveNotes: true });
+        if (result?.aiProvider && result.aiProvider !== 'heuristic') {
+          const [prov, mod] = String(result.aiProvider).split('·').map((s) => s.trim());
+          if (prov) reqProvider = prov.toLowerCase();
+          if (mod) reqModel = mod;
+        }
         return sendJson(res, 200, { ok: true, repoSlug: ctx.name, ...result }, origin);
       }
       if (req.method === 'POST' && pathname === '/api/dev/apply-readme') {
@@ -735,9 +845,12 @@ export function createServer() {
 
       sendJson(res, 404, { error: 'Not found', code: 'NOT_FOUND' }, origin);
     } catch (e) {
+      reqError = sanitizeMessage(e.message);
       sendJson(res, e.status || 500, { error: sanitizeMessage(e.message), code: e.code || 'SERVER_ERROR' }, origin);
     }
   });
+  srv.insights = insights;
+  return srv;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

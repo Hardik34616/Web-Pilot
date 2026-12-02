@@ -2,6 +2,7 @@
 // Uses WebPilot's existing AI infrastructure (providers.js) and native #log / Voice Mode UI without adding any extra navigation tab.
 
 import { generateJSON, activeKey } from './providers.js';
+import { recordTelemetry } from './telemetry.js';
 
 export const WHACKIEST_PREFIXES = [
   { prefix: 'whack', purpose: 'New features' },
@@ -97,11 +98,21 @@ export function initDeveloperMode({ getSettings, saveSettingsObj, logEl, scrollL
     if (s.dubBackendToken) headers.Authorization = `Bearer ${s.dubBackendToken}`;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 35_000);
+    const t0 = performance.now();
     try {
       const res = await fetch(`${backendBase()}${path}`, { ...opts, headers, signal: ctrl.signal });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw Object.assign(new Error(data.error || `Local bridge HTTP ${res.status}`), { code: data.code, data });
+      if (!res.ok) {
+        recordTelemetry({ kind: 'request', feature: 'dev', action: `dev.bridge ${path.replace('/api/dev/', '')}`, provider: 'backend', status: 'error', statusCode: res.status, latencyMs: performance.now() - t0, error: data.error || `HTTP ${res.status}` });
+        throw Object.assign(new Error(data.error || `Local bridge HTTP ${res.status}`), { code: data.code, data });
+      }
+      recordTelemetry({ kind: 'request', feature: 'dev', action: `dev.bridge ${path.replace('/api/dev/', '')}`, provider: 'backend', status: 'ok', statusCode: res.status, latencyMs: performance.now() - t0 });
       return data;
+    } catch (e) {
+      if (!e.data && !/HTTP \d/.test(e.message || '')) {
+        recordTelemetry({ kind: 'request', feature: 'dev', action: `dev.bridge ${path.replace('/api/dev/', '')}`, provider: 'backend', status: 'error', latencyMs: performance.now() - t0, error: e.message || 'Local bridge unreachable' });
+      }
+      throw e;
     } finally {
       clearTimeout(timer);
     }
@@ -112,14 +123,17 @@ export function initDeveloperMode({ getSettings, saveSettingsObj, logEl, scrollL
     const headers = { Accept: 'application/vnd.github+json' };
     const tok = String(s.githubToken || '').trim();
     if (tok) headers.Authorization = `Bearer ${tok}`;
+    const t0 = performance.now();
     const res = await fetch(`https://api.github.com${apiPath}`, { headers });
     if (!res.ok) {
       let msg = `GitHub API (${res.status})`;
       try { const j = await res.json(); msg = j.message || msg; } catch {}
       if (res.status === 403 && /rate limit/i.test(msg)) msg = 'GitHub public API rate limit reached — add a GitHub token in Settings.';
       if (res.status === 404 && !tok) msg = 'Repository not accessible publicly — add a GitHub token in Settings if this repo is private.';
+      recordTelemetry({ kind: 'request', feature: 'dev', action: 'dev.github_api', provider: 'github', status: 'error', statusCode: res.status, latencyMs: performance.now() - t0, host: 'github.com', error: msg });
       throw new Error(msg);
     }
+    recordTelemetry({ kind: 'request', feature: 'dev', action: 'dev.github_api', provider: 'github', status: 'ok', statusCode: res.status, latencyMs: performance.now() - t0, host: 'github.com' });
     return res.json();
   }
 
@@ -845,6 +859,7 @@ export function initDeveloperMode({ getSettings, saveSettingsObj, logEl, scrollL
     if (busy) return;
     busy = true;
     setActivity?.('busy', 'Developer Mode');
+    const actT0 = performance.now();
     try {
       if (intent.raw) addMsg('user', intent.raw);
       let spoken = '';
@@ -882,9 +897,11 @@ export function initDeveloperMode({ getSettings, saveSettingsObj, logEl, scrollL
         spoken = await runSummarizePr();
       }
       setActivity?.('done', 'Ready');
+      recordTelemetry({ kind: 'task', feature: 'dev', action: `dev.${intent.action}`, provider: 'local', status: 'ok', latencyMs: performance.now() - actT0, host: ghContext ? 'github.com' : '' });
       if (speak && spoken) await onSpeak?.(spoken);
       return spoken;
     } catch (e) {
+      recordTelemetry({ kind: 'task', feature: 'dev', action: `dev.${intent?.action || 'action'}`, provider: 'local', status: 'error', latencyMs: performance.now() - actT0, host: ghContext ? 'github.com' : '', error: e.message });
       setActivity?.('warn', 'Error');
       addMsg('error', e.message || String(e));
       if (speak) await onSpeak?.(e.message || 'Developer command failed.');

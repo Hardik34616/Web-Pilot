@@ -37,6 +37,12 @@
       <span class="brand-title">WebPilot AI</span>
     </div>
     <div class="top-actions">
+      <button id="openInsights" class="icon-btn insights-btn" title="WebPilot: Insights — Live Observability" aria-label="Open WebPilot Insights">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3.5 13h3.6l2.4-6.2 4.3 10.4 2.7-6.2 1.8 2h2.2" />
+        </svg>
+        <span class="insights-dot" aria-hidden="true"></span>
+      </button>
       <button id="openSettings" class="icon-btn" title="Settings" aria-label="Settings">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="2.9" />
@@ -613,6 +619,15 @@
         </select>
       </label>
       <p class="hint">System follows your operating system's light or dark appearance. Saved with Settings.</p>
+    </div>
+
+    <div class="card">
+      <div class="label">Observability</div>
+      <h3>WebPilot: Insights</h3>
+      <p class="hint">Real-time intelligence behind every action — live request traffic, latency, P95, errors, active devices, and feature/provider telemetry.</p>
+      <div class="row">
+        <button id="openInsightsSettings" class="primary" type="button">Open Insights Dashboard</button>
+      </div>
     </div>
 
     <div class="card">

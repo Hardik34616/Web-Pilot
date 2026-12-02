@@ -303,6 +303,17 @@ svg { flex: none; }
   color: var(--text);
 }
 .icon-btn:active { transform: scale(.93); }
+.insights-btn { position: relative; }
+.insights-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 2px var(--bg);
+}
 
 /* ---------- statusbar ---------- */
 .statusbar {

@@ -1,6 +1,8 @@
 // WebPilot AI — ElevenLabs Voice Mode Controller (STT Scribe v1 + Flash v2.5 TTS + Audio-Reactive 3D Orb).
 // Reuses the ElevenLabs API key already saved in the Dub tab — zero duplicate key prompts.
 
+import { recordTelemetry } from './telemetry.js';
+
 const ELEVEN_BASE = 'https://api.elevenlabs.io/v1';
 const DEFAULT_VOICE_ID = 'w2VczpnpJO48HDyBg1xV'; // Amay - Professional Indian English
 const $ = (s) => document.querySelector(s);
@@ -174,20 +176,29 @@ export function initVoiceAgent({
     fd.set('tag_audio_events', 'false');
     fd.set('file', new File([blob], `voice-command.${ext}`, { type: blob.type || 'audio/webm' }));
 
-    const r = await fetch(`${ELEVEN_BASE}/speech-to-text`, {
-      method: 'POST',
-      headers: { 'xi-api-key': key },
-      body: fd,
-    });
+    const t0 = performance.now();
+    let r;
+    try {
+      r = await fetch(`${ELEVEN_BASE}/speech-to-text`, {
+        method: 'POST',
+        headers: { 'xi-api-key': key },
+        body: fd,
+      });
+    } catch (e) {
+      recordTelemetry({ kind: 'request', feature: 'voice', action: 'voice.stt', provider: 'elevenlabs', model: 'scribe_v1', status: 'error', latencyMs: performance.now() - t0, error: e.message });
+      throw e;
+    }
     if (!r.ok) {
       let msg = `ElevenLabs STT error (${r.status})`;
       try {
         const j = await r.json();
         msg = j.detail?.message || j.error?.message || j.message || msg;
       } catch {}
+      recordTelemetry({ kind: 'request', feature: 'voice', action: 'voice.stt', provider: 'elevenlabs', model: 'scribe_v1', status: 'error', statusCode: r.status, latencyMs: performance.now() - t0, error: msg });
       throw new Error(msg);
     }
     const data = await r.json();
+    recordTelemetry({ kind: 'request', feature: 'voice', action: 'voice.stt', provider: 'elevenlabs', model: 'scribe_v1', status: 'ok', statusCode: r.status, latencyMs: performance.now() - t0 });
     return String(data.text || '').trim();
   }
 
@@ -216,6 +227,7 @@ export function initVoiceAgent({
           voice_settings: { stability: 0.45, similarity_boost: 0.78 },
         }),
       });
+      const ttsT0 = performance.now();
       let r = await ttsCall(cachedVoiceId);
       if (!r.ok && cachedVoiceId === DEFAULT_VOICE_ID) {
         const fb = await resolveFallbackVoiceId(key);
@@ -224,7 +236,11 @@ export function initVoiceAgent({
           r = await ttsCall(fb);
         }
       }
-      if (!r.ok) return;
+      if (!r.ok) {
+        recordTelemetry({ kind: 'request', feature: 'voice', action: 'voice.tts', provider: 'elevenlabs', model: 'eleven_flash_v2_5', status: 'error', statusCode: r.status, latencyMs: performance.now() - ttsT0, error: `HTTP ${r.status}` });
+        return;
+      }
+      recordTelemetry({ kind: 'request', feature: 'voice', action: 'voice.tts', provider: 'elevenlabs', model: 'eleven_flash_v2_5', status: 'ok', statusCode: r.status, latencyMs: performance.now() - ttsT0 });
       if (!active) return;
 
       const blob = await r.blob();
@@ -344,11 +360,16 @@ export function initVoiceAgent({
     if (!key) return;
 
     try {
+      const tokT0 = performance.now();
       const tokRes = await fetch(`${ELEVEN_BASE}/single-use-token/realtime_scribe`, {
         method: 'POST',
         headers: { 'xi-api-key': key },
       });
-      if (!tokRes.ok) throw new Error(`Token ${tokRes.status}`);
+      if (!tokRes.ok) {
+        recordTelemetry({ kind: 'request', feature: 'voice', action: 'voice.realtime_token', provider: 'elevenlabs', model: 'scribe_v2_realtime', status: 'error', statusCode: tokRes.status, latencyMs: performance.now() - tokT0, error: `Token ${tokRes.status}` });
+        throw new Error(`Token ${tokRes.status}`);
+      }
+      recordTelemetry({ kind: 'request', feature: 'voice', action: 'voice.realtime_token', provider: 'elevenlabs', model: 'scribe_v2_realtime', status: 'ok', statusCode: tokRes.status, latencyMs: performance.now() - tokT0 });
       const tokData = await tokRes.json();
       const token = tokData?.token;
       if (!token || !active || muted || paused) throw new Error('No token');
@@ -522,11 +543,14 @@ export function initVoiceAgent({
       }
       pushTurn('user', text);
       setStatus('working', 'Executing…', `“${text}”`);
+      const cmdT0 = performance.now();
       await routeVoiceCommand(text);
+      recordTelemetry({ kind: 'task', feature: 'voice', action: 'voice.turn', provider: 'elevenlabs', status: 'ok', latencyMs: performance.now() - cmdT0 });
       if (active && !paused && !muted && !isRunning() && phase !== 'speaking') {
         beginUtteranceRecording();
       }
     } catch (e) {
+      recordTelemetry({ kind: 'task', feature: 'voice', action: 'voice.turn', provider: 'elevenlabs', status: 'error', error: e.message });
       setStatus('error', 'Voice error', e.message || String(e));
       setTimeout(() => {
         if (active && !paused && !muted && !isRunning()) beginUtteranceRecording();

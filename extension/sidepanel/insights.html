@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark light" />
+  <title>WebPilot: Insights — Real-Time Observability</title>
+  <link rel="icon" href="assets/logo.png" type="image/png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans:ital,opsz,wght@0,17..18,400..700;1,17..18,400..700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" />
+  <script src="theme-init.js"></script>
+  <link rel="stylesheet" href="insights.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <div class="shell">
+    <!-- Top Header -->
+    <header class="topbar glass">
+      <div class="brand-wrap">
+        <div class="logo-ring">
+          <img src="assets/logo.png" alt="WebPilot AI" width="34" height="34" />
+        </div>
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1>WebPilot: <span class="accent-grad">Insights</span></h1>
+            <span id="liveBadge" class="live-pill" data-state="connecting">
+              <span class="pulse-dot"></span>
+              <span id="liveText">Connecting…</span>
+            </span>
+          </div>
+          <p class="tagline">Real-time intelligence behind every action.</p>
+        </div>
+      </div>
+
+      <div class="controls">
+        <div class="segmented" id="windowGroup" role="group" aria-label="Time window">
+          <button class="seg-btn" data-win="60000" type="button">1m</button>
+          <button class="seg-btn" data-win="300000" type="button">5m</button>
+          <button class="seg-btn active" data-win="900000" type="button">15m</button>
+          <button class="seg-btn" data-win="3600000" type="button">1h</button>
+          <button class="seg-btn" data-win="0" type="button">All</button>
+        </div>
+
+        <select id="themeSelect" class="ctrl-select" aria-label="Color theme">
+          <option value="system">System theme</option>
+          <option value="light">Light mode</option>
+          <option value="dark">Dark mode</option>
+        </select>
+
+        <button id="exportBtn" class="ctrl-btn" type="button" title="Export anonymized telemetry report">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 4v11M7.5 11.5L12 16l4.5-4.5M5 19.5h14" />
+          </svg>
+          <span>Export</span>
+        </button>
+
+        <button id="clearBtn" class="ctrl-btn danger-hover" type="button" title="Clear retained telemetry">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4.5 7h15M9.5 7V5a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 5v2M7 7l1 12a2 2 0 0 0 2 1.8h4a2 2 0 0 0 2-1.8L17 7" />
+          </svg>
+          <span>Clear</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Health & Connection Strip -->
+    <section class="health-strip glass" aria-label="Application health">
+      <div class="health-item">
+        <span class="h-label">System Health</span>
+        <span id="healthStatus" class="health-chip healthy">
+          <span class="h-dot"></span>
+          <span id="healthLabel">Operational</span>
+        </span>
+      </div>
+      <div class="health-sep"></div>
+      <div class="health-item">
+        <span class="h-label">Telemetry Feed</span>
+        <span id="transportVal" class="h-val mono">Initializing…</span>
+      </div>
+      <div class="health-sep"></div>
+      <div class="health-item">
+        <span class="h-label">Backend Server</span>
+        <span id="serverVal" class="h-val mono">Checking…</span>
+      </div>
+      <div class="health-sep"></div>
+      <div class="health-item">
+        <span class="h-label">Last Event</span>
+        <span id="lastEventVal" class="h-val mono">Waiting for activity</span>
+      </div>
+      <div class="health-sep"></div>
+      <div class="health-item">
+        <span class="h-label">Active Views</span>
+        <span id="sessionsVal" class="h-val mono">0 sessions</span>
+      </div>
+    </section>
+
+    <!-- 5 Mandatory KPI Bento Grid -->
+    <section class="kpi-grid" aria-label="Key metrics">
+      <article class="kpi-card glass">
+        <div class="kpi-top">
+          <span class="kpi-label">Request Traffic</span>
+          <span class="kpi-badge purple">RPM</span>
+        </div>
+        <div class="kpi-val mono" id="kpiRpm">0<span class="kpi-unit">/min</span></div>
+        <div class="kpi-sub" id="kpiRpmSub">0 requests in window · 0/min avg</div>
+      </article>
+
+      <article class="kpi-card glass">
+        <div class="kpi-top">
+          <span class="kpi-label">Error Monitoring</span>
+          <span class="kpi-badge" id="kpiErrBadge">0.0%</span>
+        </div>
+        <div class="kpi-val mono" id="kpiErrors">0<span class="kpi-unit"> failed</span></div>
+        <div class="kpi-sub" id="kpiErrSub">0.0% overall error rate</div>
+      </article>
+
+      <article class="kpi-card glass">
+        <div class="kpi-top">
+          <span class="kpi-label">Average Latency</span>
+          <span class="kpi-badge indigo">Mean</span>
+        </div>
+        <div class="kpi-val mono" id="kpiAvgLat">0<span class="kpi-unit"> ms</span></div>
+        <div class="kpi-sub" id="kpiAvgLatSub">Median (P50): 0 ms</div>
+      </article>
+
+      <article class="kpi-card glass kpi-highlight">
+        <div class="kpi-top">
+          <span class="kpi-label">P95 Latency</span>
+          <span class="kpi-badge cyan">95th Pct</span>
+        </div>
+        <div class="kpi-val mono" id="kpiP95Lat">0<span class="kpi-unit"> ms</span></div>
+        <div class="kpi-sub" id="kpiP95LatSub">Peak: 0 ms (95% finish faster)</div>
+      </article>
+
+      <article class="kpi-card glass">
+        <div class="kpi-top">
+          <span class="kpi-label">Active Users / Devices</span>
+          <span class="kpi-badge ok">Live 45s</span>
+        </div>
+        <div class="kpi-val mono" id="kpiDevices">0<span class="kpi-unit"> active</span></div>
+        <div class="kpi-sub" id="kpiDevicesSub">Connected extension instances</div>
+      </article>
+    </section>
+
+    <!-- Real-Time Performance & Traffic Charts -->
+    <section class="charts-grid" aria-label="Traffic and latency charts">
+      <div class="panel glass">
+        <div class="panel-head">
+          <div>
+            <h2>Request Traffic &amp; Errors</h2>
+            <p class="panel-sub">Observed requests and failure bursts over time</p>
+          </div>
+          <div class="legend">
+            <span class="leg-item"><i class="swatch sw-req"></i>Requests</span>
+            <span class="leg-item"><i class="swatch sw-err"></i>Errors</span>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="trafficChart"></canvas>
+          <div id="trafficTip" class="chart-tip" hidden></div>
+        </div>
+      </div>
+
+      <div class="panel glass">
+        <div class="panel-head">
+          <div>
+            <h2>Latency &amp; P95 Distribution</h2>
+            <p class="panel-sub">Average response time vs 95th percentile tail</p>
+          </div>
+          <div class="legend">
+            <span class="leg-item"><i class="swatch sw-avg"></i>Avg (ms)</span>
+            <span class="leg-item"><i class="swatch sw-p95"></i>P95 (ms)</span>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="latencyChart"></canvas>
+          <div id="latencyTip" class="chart-tip" hidden></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tasks + Feature Breakdown -->
+    <section class="mid-grid">
+      <div class="panel glass">
+        <div class="panel-head">
+          <div>
+            <h2>Task Outcomes</h2>
+            <p class="panel-sub">End-to-end execution tracking across WebPilot</p>
+          </div>
+          <span class="mono-pill" id="taskTotalPill">0 tasks</span>
+        </div>
+        <div class="task-overview">
+          <div class="donut-box">
+            <svg class="donut" viewBox="0 0 120 120" aria-hidden="true">
+              <circle class="donut-track" cx="60" cy="60" r="46" />
+              <circle id="donutOkArc" class="donut-ok" cx="60" cy="60" r="46" />
+              <circle id="donutErrArc" class="donut-err" cx="60" cy="60" r="46" />
+            </svg>
+            <div class="donut-center">
+              <span class="mono donut-pct" id="taskRatePct">—</span>
+              <span class="donut-cap">Success</span>
+            </div>
+          </div>
+          <div class="task-stats">
+            <div class="tstat">
+              <span class="tstat-label"><i class="dot ok"></i>Succeeded</span>
+              <strong class="mono" id="tasksOkCount">0</strong>
+            </div>
+            <div class="tstat">
+              <span class="tstat-label"><i class="dot err"></i>Failed / Blocked</span>
+              <strong class="mono" id="tasksFailCount">0</strong>
+            </div>
+            <div class="tstat">
+              <span class="tstat-label"><i class="dot warn"></i>Stopped by User</span>
+              <strong class="mono" id="tasksStopCount">0</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel glass">
+        <div class="panel-head">
+          <div>
+            <h2>Feature Usage &amp; Performance</h2>
+            <p class="panel-sub">Breakdown across Browser Agent, Voice, Dev Mode &amp; Dubbing</p>
+          </div>
+        </div>
+        <div id="featureList" class="feature-list"></div>
+      </div>
+    </section>
+
+    <!-- AI Provider & Service Performance -->
+    <section class="panel glass">
+      <div class="panel-head">
+        <div>
+          <h2>AI Provider &amp; Service Performance</h2>
+          <p class="panel-sub">Live throughput, error rate, and latency by upstream AI / API provider</p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="metrics-table">
+          <thead>
+            <tr>
+              <th>Provider</th>
+              <th>Status</th>
+              <th>Requests</th>
+              <th>Errors</th>
+              <th>Error Rate</th>
+              <th>Avg Latency</th>
+              <th>P95 Latency</th>
+              <th>Models / Notes</th>
+            </tr>
+          </thead>
+          <tbody id="providerRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Live Application Activity Logs -->
+    <section class="panel glass">
+      <div class="panel-head wrap">
+        <div>
+          <h2>Live Application Activity Log</h2>
+          <p class="panel-sub">Sanitized real-time operational stream (credentials, messages &amp; keys redacted)</p>
+        </div>
+        <div class="log-controls">
+          <div class="filter-pills" id="logFilters">
+            <button class="f-pill active" data-filter="all" type="button">All</button>
+            <button class="f-pill" data-filter="errors" type="button">Errors</button>
+            <button class="f-pill" data-filter="agent" type="button">Browser Agent</button>
+            <button class="f-pill" data-filter="ai" type="button">AI LLM</button>
+            <button class="f-pill" data-filter="voice" type="button">Voice Mode</button>
+            <button class="f-pill" data-filter="dev" type="button">Developer Mode</button>
+            <button class="f-pill" data-filter="dub" type="button">Dubbing</button>
+          </div>
+          <input id="logSearch" class="log-search" type="search" placeholder="Filter action, provider, host…" />
+        </div>
+      </div>
+      <div class="table-wrap log-scroll">
+        <table class="metrics-table log-table">
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Status</th>
+              <th>Feature</th>
+              <th>Action</th>
+              <th>Target / Provider</th>
+              <th>Latency</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="activityRows"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="insights.js"></script>
+</body>
+</html>

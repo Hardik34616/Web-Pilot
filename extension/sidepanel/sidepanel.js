@@ -11,6 +11,7 @@ import { detectOtpScreen, runEmailOtpFlow } from './otp.js';
 import { initDubbingUI } from './dub.js';
 import { initVoiceAgent } from './voice.js';
 import { initDeveloperMode } from './devmode.js';
+import { recordTelemetry, configureTelemetry, startTelemetryHeartbeat } from './telemetry.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -144,6 +145,11 @@ async function init() {
   $('#openSettings').addEventListener('click', () => showTab('settings'));
   $('#modelPill').addEventListener('click', () => showTab('settings'));
   $('#closePanel').addEventListener('click', () => window.close());
+  const openInsights = () => chrome.tabs?.create?.({ url: chrome.runtime.getURL('sidepanel/insights.html') });
+  $('#openInsights')?.addEventListener('click', openInsights);
+  $('#openInsightsSettings')?.addEventListener('click', openInsights);
+  configureTelemetry({ url: settings.dubBackendUrl, token: settings.dubBackendToken, surface: 'sidepanel' });
+  startTelemetryHeartbeat('sidepanel');
   // appearance
   applyTheme(settings.theme || 'system');
   $('#theme').addEventListener('change', () => applyTheme($('#theme').value));
@@ -1339,14 +1345,18 @@ function setRunning(on) {
 
 async function runTask(instruction, mode) {
   addMsg('user', instruction);
+  const taskT0 = performance.now();
+  const triggerSource = voiceUI?.isActive() ? 'voice' : 'panel';
   const tab = await getActiveTab();
   const useAI = !!activeKey(settings);
   if (!tab) {
+    recordTelemetry({ kind: 'task', feature: 'agent', action: 'agent.task', status: 'error', latencyMs: performance.now() - taskT0, error: 'No active browser tab found', meta: { mode, source: triggerSource } });
     await voiceUI?.notifyTaskFinished('error', 'No active browser tab found.');
     return;
   }
   if (!scriptable(tab.url) && !useAI) {
     const msg = 'I can only work on regular web pages without an AI key. Open a website (or the demo form), or add a free Groq key in Settings so I can navigate on my own.';
+    recordTelemetry({ kind: 'task', feature: 'agent', action: 'agent.task', status: 'blocked', latencyMs: performance.now() - taskT0, host: hostOf(tab.url), meta: { mode, source: triggerSource } });
     addMsg('assistant', msg);
     await voiceUI?.notifyTaskFinished('blocked', msg);
     return;
@@ -1666,8 +1676,10 @@ async function runTask(instruction, mode) {
         const changing = isPageChanging(a);
         const stopWatching = changing ? watchNewTab(tabId) : null;
         const stopDl = a.type === 'click' || a.type === 'press' ? watchDownloads() : null;
+        const actT0 = performance.now();
         try {
           const res = await perform(a, value, tabId, { originTabId, instruction, profile: prof, steps, snap, excludeOtps: [...triedOtps] });
+          recordTelemetry({ kind: 'request', feature: 'agent', action: `agent.${a.type}`, provider: 'browser', status: 'ok', latencyMs: performance.now() - actT0, host: hostOf(snap.url), meta: { actionType: a.type, mode } });
           counts.done++;
           if (res?.newTabId) tabId = res.newTabId;
           if (res?.otpResult?.otp) triedOtps.add(res.otpResult.otp);
@@ -1711,6 +1723,7 @@ async function runTask(instruction, mode) {
             else steps.push(`${describeStep(a, el)} → ok`);
           }
         } catch (e) {
+          recordTelemetry({ kind: 'request', feature: 'agent', action: `agent.${a.type}`, provider: 'browser', status: 'error', latencyMs: performance.now() - actT0, host: hostOf(snap.url), error: e.message, meta: { actionType: a.type, mode } });
           stopWatching?.();
           stopDl?.();
           card.set(i, 'failed', e.message);
@@ -1778,6 +1791,17 @@ async function runTask(instruction, mode) {
   setActivity(['achieved', 'completed'].includes(status) ? 'done' : 'warn',
     { achieved: 'Task completed', completed: 'Task completed', stopped: 'Stopped', 'needs-help': 'Needs your help', blocked: 'Can’t be done here', 'step-limit': 'Paused', error: 'Error' }[status] || 'Finished');
   stopRequested = false;
+  recordTelemetry({
+    kind: 'task',
+    feature: 'agent',
+    action: 'agent.task',
+    provider: useAI ? providerOf(settings) : 'browser',
+    model: useAI ? activeModel(settings) : 'offline-matcher',
+    status: ['achieved', 'completed'].includes(status) ? 'ok' : ['error', 'blocked'].includes(status) ? 'error' : 'stopped',
+    latencyMs: performance.now() - taskT0,
+    host: hostOf(tab.url),
+    meta: { mode, stepsDone: counts.done, stepsFailed: counts.failed, source: triggerSource },
+  });
   voiceUI?.notifyTaskFinished(status, note);
 
   history.unshift({
@@ -2042,6 +2066,7 @@ async function saveSettings() {
   settings = structuredClone(draft);
   setMode(settings.mode);
   await store.set('settings', settings);
+  configureTelemetry({ url: settings.dubBackendUrl, token: settings.dubBackendToken });
   lastModelNotice = null;
   updateStatus();
   devUI?.refreshContext();

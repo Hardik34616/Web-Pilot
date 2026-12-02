@@ -4,6 +4,8 @@
 //  - only genuine overload / server errors get one quick retry,
 //  - responses are capped (the agent only needs a small JSON object).
 
+import { recordTelemetry } from './telemetry.js';
+
 export const PROVIDERS = {
   groq: {
     name: 'Groq',
@@ -283,13 +285,35 @@ async function generateWithProvider(id, settings, prompt, onNotice, { maxTokens 
   for (const model of candidates) {
     const img = image && isVisionModel(model) ? image : null;
     for (let attempt = 1; attempt <= 2; attempt++) {
+      const t0 = performance.now();
       try {
         const raw = p.kind === 'gemini'
           ? await geminiGenerate(p, model, key, prompt, img)
           : await openaiGenerate(p, model, key, prompt, { maxTokens, image: img });
         sticky[id] = model;
+        recordTelemetry({
+          kind: 'request',
+          feature: 'ai',
+          action: 'ai.generate',
+          provider: id,
+          model,
+          status: 'ok',
+          latencyMs: performance.now() - t0,
+          meta: { sawImage: !!img },
+        });
         return { raw, model, sawImage: !!img };
       } catch (e) {
+        recordTelemetry({
+          kind: 'request',
+          feature: 'ai',
+          action: 'ai.generate',
+          provider: id,
+          model,
+          status: 'error',
+          latencyMs: performance.now() - t0,
+          error: e.message,
+          meta: { errorKind: e.kind || 'error' },
+        });
         if (e.kind === 'auth') { const err = new Error(`${p.name} rejected the API key: ${e.message}`); err.isAuth = true; throw err; }
         errors.push(`${model}: ${e.message}`);
         if (e.kind === 'transient' && attempt === 1) { await sleep(700); continue; }
